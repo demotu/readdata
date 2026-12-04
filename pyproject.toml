@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Marcos Duarte", email = "duartexyz@gmail.com" }]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = ["urllib3>=2"]
 keywords = ["data", "datasets", "zenodo", "github", "duckdb", "parquet", "marimo", "pyodide", "reproducibility"]
 classifiers = [
@@ -47,7 +47,7 @@ packages = ["readdata"]
 version = { attr = "readdata.__version__" }
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py310"
 line-length = 110
 
 [tool.ruff.lint]
