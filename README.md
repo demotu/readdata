@@ -1,5 +1,8 @@
 # [readdata](https://pypi.org/project/readdata/)
 
+[![PyPI version](https://badge.fury.io/py/readdata.svg)](https://badge.fury.io/py/readdata)
+[![DOI](https://zenodo.org/badge/1483328523.svg)](https://zenodo.org/badge/latestdoi/1483328523)
+
 Read repository files and structured data releases transparently—locally, over HTTP(S), from GitHub or Zenodo, or in the browser (Pyodide / marimo WebAssembly).
 
 `readdata` provides two small, complementary APIs with isolated dependencies:
