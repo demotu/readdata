@@ -10,6 +10,8 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 
 from . import _figshare
+from ._hash import file_sha256 as _file_sha256
+from ._hash import normalize_sha256 as _normalize_sha256
 from ._paths import relative_posix_path
 
 DEFAULT_CACHE_DIR_NAME = "readdata-cache"
@@ -20,23 +22,6 @@ def _normalize_base_url(base_url: str) -> str:
     if url.scheme not in ("http", "https") or not url.netloc or url.query or url.fragment:
         raise ValueError(f"Expected an HTTP(S) base directory URL, got {base_url!r}")
     return base_url.rstrip("/") + "/"
-
-
-def _normalize_sha256(digest: str) -> str:
-    normalized = digest.strip().lower()
-    if normalized.startswith("sha256:"):
-        normalized = normalized[len("sha256:"):]
-    if len(normalized) != 64 or any(c not in "0123456789abcdef" for c in normalized):
-        raise ValueError(f"Expected a 64-character hexadecimal SHA-256 digest, got {digest!r}")
-    return normalized
-
-
-def _file_sha256(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
 
 
 def _default_start_dir() -> Path | None:

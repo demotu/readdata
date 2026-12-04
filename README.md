@@ -24,6 +24,12 @@ For manifest-backed Parquet/DuckDB releases and remote byte-range streaming:
 pip install "readdata[release]"
 ```
 
+For Polars lazy scans (`Release.lazyframe()`):
+
+```bash
+pip install "readdata[polars]"
+```
+
 For remote binary streaming without DuckDB:
 
 ```bash
@@ -65,8 +71,16 @@ Designed for versioned datasets whose root directory contains a `metadata.json` 
 ```json
 {
   "resources": {
-    "trials": {"path": "trials.parquet", "bytes": 41200},
+    "trials": {"path": "trials.parquet", "bytes": 41200, "sha256": "...", "group": "core"},
     "features": {"path": "features/pressure.parquet", "zenodo_filename": "features_pressure.parquet"},
+    "signals": {
+      "paths": [
+        {"path": "signals/part1.parquet", "bytes": 1200000, "sha256": "..."},
+        {"path": "signals/part2.parquet", "bytes": 1350000, "sha256": "..."}
+      ],
+      "union_by_name": true,
+      "groups": ["signals", "core"]
+    },
     "scans": {"path": "scans.zip", "bytes": 182400120}
   }
 }
@@ -81,9 +95,18 @@ from readdata import Release
 # Local first (env var or local directory with metadata.json), else Zenodo
 ppds = Release.auto("data", env="PPDS_DATA", fallback=Release.zenodo(24544934))
 
-# Query Parquet resources lazily with DuckDB
+# Inspect available Parquet tables without touching remote files
+names = ppds.table_names(group="core")
+
+# Query Parquet resources lazily with DuckDB (selective by name or group, or incremental via register)
 with ppds.connect(["trials", "contacts"]) as con:
     rows = con.sql("SELECT * FROM trials LIMIT 5").fetchall()
+
+# Or scan directly with Polars (requires `pip install "readdata[polars]"`)
+lf = ppds.lazyframe("signals")
+
+# Verify local downloads against manifest bytes and SHA-256 digests
+ppds.verify()
 
 # Stream a single file out of a large remote ZIP without downloading the archive
 with ppds.open_resource("scans") as stream, ZipFile(stream) as archive:
@@ -106,6 +129,9 @@ Executable [marimo](https://marimo.io) notebooks in [`docs/`](docs/) demonstrate
 | [`docs/github_repo_files.py`](docs/github_repo_files.py) | `Repo.github`, `repo_file`, `functools.partial`, `sha256` verification with [BMClab/BMC](https://github.com/BMClab/BMC) | [Open in molab](https://molab.marimo.io/github/demotu/readdata/blob/main/docs/github_repo_files.py) · [Open in marimo.app](https://marimo.app/github.com/demotu/readdata/blob/main/docs/github_repo_files.py) |
 | [`docs/zenodo_releases.py`](docs/zenodo_releases.py) | `Release.auto`, `Release.zenodo`, DuckDB SQL views over remote Parquet, and byte-range streaming from `scans.zip` with [PPDS](https://doi.org/10.5281/zenodo.24544934) | [Open in molab](https://molab.marimo.io/github/demotu/readdata/blob/main/docs/zenodo_releases.py) · [Open in marimo.app](https://marimo.app/github.com/demotu/readdata/blob/main/docs/zenodo_releases.py) |
 | [`docs/figshare_datasets.py`](docs/figshare_datasets.py) | `Repo.figshare`, `list_files()`, and `Release.figshare` byte-range streaming from a 585 MB ZIP with [RBDS](https://doi.org/10.6084/m9.figshare.4543435.v4) & [WBDS](https://doi.org/10.6084/m9.figshare.5722711.v2) | [Open in molab](https://molab.marimo.io/github/demotu/readdata/blob/main/docs/figshare_datasets.py) |
+| [`docs/multi_file_releases.py`](docs/multi_file_releases.py) | Multi-file `paths` resources (`union_by_name`), `group` filtering, incremental `register()`, Polars `lazyframe()`, and local `verify()` | [Open in molab](https://molab.marimo.io/github/demotu/readdata/blob/main/docs/multi_file_releases.py) · [Open in marimo.app](https://marimo.app/github/demotu/readdata/blob/main/docs/multi_file_releases.py) |
+
+See [`docs/design_choices.md`](docs/design_choices.md) for the rationale behind `Release`'s manifest schema, selective registration, multi-file `union_by_name`, dependency isolation, and testing layout.
 
 Run any example locally with `uv`:
 

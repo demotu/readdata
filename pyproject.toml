@@ -25,12 +25,13 @@ http = [
     "fsspec[http]; sys_platform != 'emscripten'",
     "fsspec; sys_platform == 'emscripten'",
 ]
+polars = ["polars"]
 release = [
     "fsspec[http]; sys_platform != 'emscripten'",
     "fsspec; sys_platform == 'emscripten'",
     "duckdb",
 ]
-test = ["pytest", "duckdb", "fsspec[http]"]
+test = ["pytest", "duckdb", "fsspec[http]", "polars"]
 
 [dependency-groups]
 dev = ["build", "pytest", "ruff>=0.15", "twine"]

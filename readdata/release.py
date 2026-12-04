@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 
 from . import _figshare
+from ._hash import file_sha256, normalize_sha256
 from ._paths import relative_posix_path
 
 ZENODO_FILES = "https://zenodo.org/api/records/{record}/files/"
@@ -22,7 +23,7 @@ def _import_duckdb():
         import duckdb
     except ImportError as exc:
         raise ImportError(
-            "DuckDB is required for Release.table() and Release.connect(). "
+            "DuckDB is required for Release.table(), Release.register(), and Release.connect(). "
             "Install it with: pip install 'readdata[release]'"
         ) from exc
     return duckdb
@@ -39,13 +40,31 @@ def _import_fsspec():
     return fsspec
 
 
+def _import_polars():
+    try:
+        import polars
+    except ImportError as exc:
+        raise ImportError(
+            "Polars is required for Release.lazyframe(). "
+            "Install it with: pip install 'readdata[polars]'"
+        ) from exc
+    return polars
+
+
+def _matches_group(spec: dict, group: str) -> bool:
+    if spec.get("group") == group:
+        return True
+    groups = spec.get("groups")
+    return isinstance(groups, (list, tuple)) and group in groups
+
+
 @dataclass(frozen=True)
 class Release:
     """A release root with a ``metadata.json`` file declaring resources by name and path.
 
     Use ``local()``, ``http()``, ``zenodo()``, ``figshare()``, or ``auto()`` to select the
     source. Metadata is fetched on first use. ``connect()`` returns an independent DuckDB
-    connection.
+    connection, and ``lazyframe()`` returns a Polars ``LazyFrame`` for Parquet resources.
     """
 
     root: Path | str
@@ -189,14 +208,92 @@ class Release:
         http = fsspec.filesystem("http")
         return http.open(target, "rb", block_size=64 * 1024, cache_type="readahead", size=size)
 
-    def open_resource(self, name: str):
-        """Open a named resource, using its manifest size for remote byte ranges."""
+    def _resource_entries(self, name: str) -> list[dict]:
+        """Normalize a single-file ('path') or multi-file ('paths') resource spec into entry dicts."""
         spec = self.metadata["resources"][name]
-        size = spec.get("bytes")
+        has_path = "path" in spec
+        has_paths = "paths" in spec
+        if has_path and has_paths:
+            raise ValueError(f"Resource {name!r} cannot declare both 'path' and 'paths'")
+        if has_path:
+            if not isinstance(spec["path"], str):
+                raise ValueError(f"Resource {name!r} 'path' must be a string")
+            return [spec]
+        if has_paths:
+            raw_paths = spec["paths"]
+            if not isinstance(raw_paths, (list, tuple)) or not raw_paths:
+                raise ValueError(f"Resource {name!r} 'paths' must be a non-empty list")
+            entries = []
+            for item in raw_paths:
+                if isinstance(item, str):
+                    entries.append({"path": item})
+                elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                    entries.append(item)
+                else:
+                    raise ValueError(
+                        f"Resource {name!r} 'paths' entries must be strings or dicts with a 'path' string"
+                    )
+            return entries
+        raise ValueError(f"Resource {name!r} must declare 'path' or 'paths'")
+
+    def _entry_path(self, entry: dict) -> str:
+        path = entry["path"]
+        deposit_name = entry.get("zenodo_filename", path.replace("/", "_"))
+        if self.flat:
+            return deposit_name
+        if (
+            isinstance(self.root, Path)
+            and not (self.root / relative_posix_path(path, label="release-relative")).is_file()
+            and (self.root / relative_posix_path(deposit_name, label="release-relative")).is_file()
+        ):
+            return deposit_name
+        return path
+
+    def _entry_location(self, entry: dict) -> str:
+        path = self._entry_path(entry)
+        if isinstance(self.root, Path):
+            return str(self.root / relative_posix_path(path, label="release-relative"))
+        return self.location(path)
+
+    def _is_parquet_resource(self, name: str) -> bool:
+        entries = self._resource_entries(name)
+        return all(PurePosixPath(entry["path"]).suffix.lower() == ".parquet" for entry in entries)
+
+    def _select_resources(
+        self,
+        names: str | Iterable[str] | None,
+        group: str | None,
+        *,
+        parquet_only: bool,
+    ) -> list[str]:
+        if names is not None and group is not None:
+            raise ValueError("Pass either 'names' or 'group', not both")
+        if names is not None:
+            return [names] if isinstance(names, str) else list(names)
+        selected = [
+            name
+            for name, spec in self.metadata["resources"].items()
+            if (not parquet_only or self._is_parquet_resource(name))
+            and (group is None or _matches_group(spec, group))
+        ]
+        if group is not None and not selected:
+            kind = "Parquet resources" if parquet_only else "resources"
+            raise LookupError(f"No {kind} found for group {group!r}")
+        return selected
+
+    def open_resource(self, name: str):
+        """Open a single-file named resource, using its manifest size for remote byte ranges."""
+        entries = self._resource_entries(name)
+        if len(entries) != 1:
+            raise ValueError(
+                f"Resource {name!r} has {len(entries)} files; open individual files with open_file()"
+            )
+        entry = entries[0]
+        size = entry.get("bytes")
         if self._figshare is not None:
-            entry = self._resolve_figshare(self.resource_path(name))
-            return self._open(entry.download_url, entry.size if size is None else size)
-        return self._open(self.resource_location(name), size)
+            resolved = self._resolve_figshare(self._entry_path(entry))
+            return self._open(resolved.download_url, resolved.size if size is None else size)
+        return self._open(self._entry_location(entry), size)
 
     @cached_property
     def metadata(self) -> dict:
@@ -211,34 +308,43 @@ class Release:
                 "Select the directory containing the downloaded metadata.json or configure a hosted release."
             ) from exc
 
+    def table_names(self, *, group: str | None = None) -> list[str]:
+        """List Parquet table names declared in ``metadata.json`` without opening any files."""
+        return [
+            name
+            for name, spec in self.metadata["resources"].items()
+            if self._is_parquet_resource(name) and (group is None or _matches_group(spec, group))
+        ]
+
+    def resource_paths(self, name: str) -> list[str]:
+        """Return all file paths for a single-file or multi-file resource in the active layout."""
+        return [self._entry_path(entry) for entry in self._resource_entries(name)]
+
     def resource_path(self, name: str) -> str:
-        """Return the named resource's path for the selected source layout."""
-        spec = self.metadata["resources"][name]
-        path = spec["path"]
-        deposit_name = spec.get("zenodo_filename", path.replace("/", "_"))
-        if self.flat:
-            return deposit_name
-        if (
-            isinstance(self.root, Path)
-            and not (self.root / relative_posix_path(path, label="release-relative")).is_file()
-            and (self.root / relative_posix_path(deposit_name, label="release-relative")).is_file()
-        ):
-            return deposit_name
-        return path
+        """Return a single-file resource's path for the selected source layout."""
+        paths = self.resource_paths(name)
+        if len(paths) != 1:
+            raise ValueError(f"Resource {name!r} has {len(paths)} files; use resource_paths()")
+        return paths[0]
+
+    def resource_locations(self, name: str) -> list[str]:
+        """Resolve all files of a resource to local paths or URLs."""
+        return [self._entry_location(entry) for entry in self._resource_entries(name)]
 
     def resource_location(self, name: str) -> str:
-        """Resolve a named resource using the paths declared in the manifest."""
-        path = self.resource_path(name)
-        if isinstance(self.root, Path):
-            return str(self.root / relative_posix_path(path, label="release-relative"))
-        return self.location(path)
+        """Resolve a single-file resource using the paths declared in the manifest."""
+        locations = self.resource_locations(name)
+        if len(locations) != 1:
+            raise ValueError(f"Resource {name!r} has {len(locations)} files; use resource_locations()")
+        return locations[0]
 
-    def table(self, name: str, *, connection=None):
-        """Return a lazy DuckDB relation, optionally in an existing SQL session."""
-        if PurePosixPath(self.metadata["resources"][name]["path"]).suffix.lower() != ".parquet":
+    def table(self, name: str, *, connection=None, union_by_name: bool | None = None):
+        """Return a lazy DuckDB relation for a single-file or multi-file Parquet resource."""
+        if not self._is_parquet_resource(name):
             raise ValueError(f"Resource {name!r} is not a Parquet table")
         duckdb = _import_duckdb()
         con = connection if connection is not None else duckdb.connect()
+        entries = self._resource_entries(name)
         if sys.platform == "emscripten" and isinstance(self.root, str):
             _import_fsspec()
             from ._browser import ReleaseFileSystem
@@ -246,36 +352,138 @@ class Release:
             fs = ReleaseFileSystem()
             if not con.filesystem_is_registered(fs.protocol):
                 con.register_filesystem(fs)
-            size = self.metadata["resources"][name].get("bytes")
-            if self._figshare is not None:
-                entry = self._resolve_figshare(self.resource_path(name))
-                target, size = entry.download_url, (entry.size if size is None else size)
-            else:
-                target = self.resource_location(name)
-            path = fs.resource(target, size)
+            paths = []
+            for entry in entries:
+                size = entry.get("bytes")
+                if self._figshare is not None:
+                    resolved = self._resolve_figshare(self._entry_path(entry))
+                    target, size = resolved.download_url, (resolved.size if size is None else size)
+                else:
+                    target = self._entry_location(entry)
+                paths.append(fs.resource(target, size))
         else:
-            path = self.resource_location(name)
-        return con.read_parquet(path, hive_partitioning=False)
+            paths = [self._entry_location(entry) for entry in entries]
+        source: str | list[str] = paths[0] if len(paths) == 1 else paths
+        spec = self.metadata["resources"][name]
+        use_union = bool(spec.get("union_by_name", False)) if union_by_name is None else bool(union_by_name)
+        if use_union:
+            return con.read_parquet(source, hive_partitioning=False, union_by_name=True)
+        return con.read_parquet(source, hive_partitioning=False)
 
-    def connect(self, names: str | Iterable[str] | None = None):
-        """Open a SQL session with views for the requested (default: all) Parquet resources.
+    def register(
+        self,
+        connection,
+        names: str | Iterable[str] | None = None,
+        *,
+        group: str | None = None,
+    ) -> list[str]:
+        """Register DuckDB views for the selected Parquet resources on an existing connection."""
+        selected = self._select_resources(names, group, parquet_only=True)
+        for name in selected:
+            self.table(name, connection=connection).create_view(name)
+        return selected
 
+    def connect(
+        self,
+        names: str | Iterable[str] | None = None,
+        *,
+        group: str | None = None,
+    ):
+        """Open a DuckDB session with views for the requested Parquet resources.
+
+        Pass ``names`` (including ``()`` for an empty session to register views on demand with
+        :meth:`register`) or ``group`` to avoid eagerly inspecting unrelated remote tables.
         Use as a context manager or close the connection after your queries.
         """
-        if names is None:
-            names = [
-                name
-                for name, spec in self.metadata["resources"].items()
-                if PurePosixPath(spec["path"]).suffix.lower() == ".parquet"
-            ]
-        elif isinstance(names, str):
-            names = [names]
+        selected = self._select_resources(names, group, parquet_only=True)
         duckdb = _import_duckdb()
         con = duckdb.connect()
         try:
-            for name in names:
+            if isinstance(self.root, str) and sys.platform != "emscripten":
+                try:
+                    con.execute("SET enable_http_metadata_cache = true")
+                except Exception:
+                    pass
+            for name in selected:
                 self.table(name, connection=con).create_view(name)
         except BaseException:
             con.close()
             raise
         return con
+
+    def lazyframe(self, name: str, *, union_by_name: bool | None = None, **kwargs):
+        """Return a Polars ``LazyFrame`` scanning a single-file or multi-file Parquet resource.
+
+        Works for local releases and HTTP(S) servers supporting standard range requests.
+        For remote Zenodo or browser (Pyodide/WebAssembly) queries, prefer :meth:`table` or
+        :meth:`connect`.
+        """
+        if not self._is_parquet_resource(name):
+            raise ValueError(f"Resource {name!r} is not a Parquet table")
+        if sys.platform == "emscripten" and isinstance(self.root, str):
+            raise NotImplementedError(
+                "Remote Release.lazyframe() is not supported in Pyodide/WebAssembly; "
+                "use Release.table() or Release.connect()"
+            )
+        pl = _import_polars()
+        locations = self.resource_locations(name)
+        spec = self.metadata["resources"][name]
+        use_union = bool(spec.get("union_by_name", False)) if union_by_name is None else bool(union_by_name)
+        scan_kwargs = {"hive_partitioning": False, **kwargs}
+        if len(locations) == 1:
+            return pl.scan_parquet(locations[0], **scan_kwargs)
+        if use_union:
+            return pl.concat(
+                [pl.scan_parquet(loc, **scan_kwargs) for loc in locations],
+                how="diagonal_relaxed",
+            )
+        return pl.scan_parquet(locations, **scan_kwargs)
+
+    def verify(
+        self,
+        names: str | Iterable[str] | None = None,
+        *,
+        group: str | None = None,
+        check_hash: bool = True,
+        require_hash: bool = False,
+    ) -> dict[str, list[Path]]:
+        """Verify local release files against manifest existence, ``bytes``, and ``sha256``.
+
+        Raises ``FileNotFoundError`` for missing files and ``ValueError`` for size or digest
+        mismatches (or missing ``sha256`` when ``require_hash=True``).
+        """
+        if not isinstance(self.root, Path):
+            raise ValueError("Release.verify() only supports local releases")
+        selected = self._select_resources(names, group, parquet_only=False)
+        verified: dict[str, list[Path]] = {}
+        for name in selected:
+            files: list[Path] = []
+            for entry in self._resource_entries(name):
+                file_path = Path(self._entry_location(entry))
+                if not file_path.is_file():
+                    raise FileNotFoundError(f"Missing file for resource {name!r}: {file_path}")
+                expected_bytes = entry.get("bytes")
+                if expected_bytes is not None:
+                    actual_bytes = file_path.stat().st_size
+                    if actual_bytes != expected_bytes:
+                        raise ValueError(
+                            f"Size mismatch for resource {name!r} ({file_path}): "
+                            f"expected {expected_bytes} bytes, got {actual_bytes}"
+                        )
+                if check_hash:
+                    declared_hash = entry.get("sha256")
+                    if declared_hash is not None:
+                        expected_hash = normalize_sha256(declared_hash)
+                        actual_hash = file_sha256(file_path)
+                        if actual_hash != expected_hash:
+                            raise ValueError(
+                                f"SHA-256 mismatch for resource {name!r} ({file_path}): "
+                                f"expected {expected_hash}, got {actual_hash}"
+                            )
+                    elif require_hash:
+                        raise ValueError(
+                            f"Resource {name!r} ({file_path.name}) does not declare a sha256 digest"
+                        )
+                files.append(file_path)
+            verified[name] = files
+        return verified

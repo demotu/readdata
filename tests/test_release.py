@@ -276,3 +276,256 @@ def test_full_responses_are_shared_by_later_readers(monkeypatch):
         assert stream.read(3) == contents[:3]
     assert requests == ["https://example.org/no-range", "https://example.org/other"]
     assert list(_browser._full_files) == [("https://example.org/other", len(contents))]
+
+
+def test_multi_file_parquet_resource_and_union_by_name(tmp_path):
+    parts = tmp_path / "parts"
+    parts.mkdir()
+    duckdb.sql("SELECT 1 AS id, 10 AS a").to_parquet(str(parts / "p1.parquet"))
+    duckdb.sql("SELECT 2 AS id, 20 AS a").to_parquet(str(parts / "p2.parquet"))
+    duckdb.sql("SELECT 3 AS id, 30 AS b").to_parquet(str(tmp_path / "flat_p3.parquet"))
+
+    resources = {
+        "same_schema": {"paths": ["parts/p1.parquet", "parts/p2.parquet"]},
+        "mixed_schema": {
+            "paths": [
+                {"path": "parts/p1.parquet"},
+                {"path": "parts/p3.parquet", "zenodo_filename": "flat_p3.parquet"},
+            ],
+            "union_by_name": True,
+        },
+        "bad_both": {"path": "parts/p1.parquet", "paths": ["parts/p2.parquet"]},
+        "bad_empty": {"paths": []},
+        "bad_non_parquet": {"paths": ["parts/p1.parquet", "parts/notes.txt"]},
+    }
+    (tmp_path / "metadata.json").write_text(json.dumps({"resources": resources}))
+    rel = Release.local(tmp_path)
+
+    assert rel.resource_paths("same_schema") == ["parts/p1.parquet", "parts/p2.parquet"]
+    assert rel.resource_paths("mixed_schema") == ["parts/p1.parquet", "flat_p3.parquet"]
+    assert len(rel.resource_locations("same_schema")) == 2
+    assert rel.table("same_schema").order("id").fetchall() == [(1, 10), (2, 20)]
+    assert rel.table("mixed_schema").order("id").fetchall() == [(1, 10, None), (3, None, 30)]
+
+    with rel.connect(["same_schema", "mixed_schema"]) as con:
+        assert con.sql("SELECT count(*) FROM same_schema").fetchall() == [(2,)]
+        assert con.sql("SELECT id, a, b FROM mixed_schema ORDER BY id").fetchall() == [
+            (1, 10, None),
+            (3, None, 30),
+        ]
+
+    with pytest.raises(ValueError, match="resource_paths"):
+        rel.resource_path("same_schema")
+    with pytest.raises(ValueError, match="resource_locations"):
+        rel.resource_location("same_schema")
+    with pytest.raises(ValueError, match="open_file"):
+        rel.open_resource("same_schema")
+    with pytest.raises(ValueError, match="both 'path' and 'paths'"):
+        rel.resource_paths("bad_both")
+    with pytest.raises(ValueError, match="non-empty list"):
+        rel.resource_paths("bad_empty")
+    with pytest.raises(ValueError, match="not a Parquet table"):
+        rel.table("bad_non_parquet")
+
+
+def test_multi_file_browser_parquet_reads_all_shards(tmp_path, monkeypatch):
+    from readdata import _browser
+
+    payloads = {}
+    for name, sql in (("p1.parquet", "SELECT 1 AS k"), ("p2.parquet", "SELECT 2 AS k")):
+        path = tmp_path / name
+        duckdb.sql(sql).to_parquet(str(path))
+        payloads[f"https://example.org/data/{name}"] = path.read_bytes()
+    manifest = {
+        "resources": {
+            "shards": {
+                "paths": [
+                    {"path": "p1.parquet", "bytes": len(payloads["https://example.org/data/p1.parquet"])},
+                    {"path": "p2.parquet", "bytes": len(payloads["https://example.org/data/p2.parquet"])},
+                ]
+            }
+        }
+    }
+    payloads["https://example.org/data/metadata.json"] = json.dumps(manifest).encode()
+
+    def fetch(url, start=None, stop=None):
+        data = payloads[url]
+        if start is not None and stop is not None:
+            return 206, data[start:stop]
+        return 200, data
+
+    monkeypatch.setattr(sys, "platform", "emscripten")
+    monkeypatch.setattr(_browser, "_request", fetch)
+    _browser._blocks.clear()
+    rel = Release.http("https://example.org/data")
+    assert rel.table("shards").order("k").fetchall() == [(1,), (2,)]
+    _browser._blocks.clear()
+
+
+def test_group_filtering_and_incremental_register_avoid_unneeded_http_requests(tmp_path):
+    for name, val in (("s16_trials.parquet", 1), ("s16_signals.parquet", 2), ("s17_signals.parquet", 3)):
+        duckdb.sql(f"SELECT {val} AS v").to_parquet(str(tmp_path / name))
+    (tmp_path / "notes.txt").write_text("hi")
+    resources = {
+        "s16_trials": {"path": "s16_trials.parquet", "group": "santos16"},
+        "s16_signals": {"path": "s16_signals.parquet", "groups": ["santos16", "signals"]},
+        "s17_signals": {"path": "s17_signals.parquet", "groups": ["santos17", "signals"]},
+        "notes": {"path": "notes.txt", "group": "santos16"},
+    }
+    (tmp_path / "metadata.json").write_text(json.dumps({"resources": resources}))
+
+    requested: list[str] = []
+
+    class TrackingHandler(SimpleHTTPRequestHandler):
+        def do_HEAD(self):
+            requested.append(self.path)
+            super().do_HEAD()
+
+        def do_GET(self):
+            requested.append(self.path)
+            super().do_GET()
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(TrackingHandler, directory=str(tmp_path)))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        rel = Release.http(f"http://{host}:{port}/")
+        assert rel.table_names() == ["s16_trials", "s16_signals", "s17_signals"]
+        assert rel.table_names(group="santos16") == ["s16_trials", "s16_signals"]
+        assert rel.table_names(group="signals") == ["s16_signals", "s17_signals"]
+        assert rel.table_names(group="missing") == []
+
+        # Group-scoped connect touches only santos16 tables, never s17_signals.
+        requested.clear()
+        with rel.connect(group="santos16") as con:
+            assert {r[0] for r in con.sql("SHOW TABLES").fetchall()} == {"s16_trials", "s16_signals"}
+            assert con.sql("SELECT v FROM s16_trials").fetchall() == [(1,)]
+        assert "/s17_signals.parquet" not in requested
+
+        # Empty connect performs zero Parquet fetches; register() loads views on demand.
+        requested.clear()
+        with rel.connect(()) as con:
+            assert con.sql("SHOW TABLES").fetchall() == []
+            assert requested == []
+            assert rel.register(con, "s16_trials") == ["s16_trials"]
+            assert con.sql("SELECT v FROM s16_trials").fetchall() == [(1,)]
+        assert "/s16_signals.parquet" not in requested
+        assert "/s17_signals.parquet" not in requested
+
+        with pytest.raises(ValueError, match="not both"):
+            rel.connect("s16_trials", group="santos16")
+        with pytest.raises(LookupError, match="missing"):
+            rel.connect(group="missing")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_lazyframe_single_and_multi_file_with_union_by_name(tmp_path, monkeypatch):
+    pl = pytest.importorskip("polars")
+
+    duckdb.sql("SELECT 1 AS id, 10 AS a").to_parquet(str(tmp_path / "p1.parquet"))
+    duckdb.sql("SELECT 2 AS id, 20 AS a").to_parquet(str(tmp_path / "p2.parquet"))
+    duckdb.sql("SELECT 3 AS id, 30 AS b").to_parquet(str(tmp_path / "p3.parquet"))
+    resources = {
+        "one": {"path": "p1.parquet"},
+        "same": {"paths": ["p1.parquet", "p2.parquet"]},
+        "mixed": {"paths": ["p1.parquet", "p3.parquet"], "union_by_name": True},
+        "blob": {"path": "data.bin"},
+    }
+    (tmp_path / "metadata.json").write_text(json.dumps({"resources": resources}))
+    rel = Release.local(tmp_path)
+
+    lf_one = rel.lazyframe("one")
+    assert isinstance(lf_one, pl.LazyFrame)
+    assert lf_one.collect().to_dicts() == [{"id": 1, "a": 10}]
+    assert rel.lazyframe("same").sort("id").collect().to_dicts() == [
+        {"id": 1, "a": 10},
+        {"id": 2, "a": 20},
+    ]
+    assert rel.lazyframe("mixed").sort("id").collect().to_dicts() == [
+        {"id": 1, "a": 10, "b": None},
+        {"id": 3, "a": None, "b": 30},
+    ]
+    with pytest.raises(ValueError, match="not a Parquet table"):
+        rel.lazyframe("blob")
+
+    monkeypatch.setattr(sys, "platform", "emscripten")
+    remote = Release.http("https://example.org/data")
+    monkeypatch.setitem(remote.__dict__, "metadata", {"resources": {"one": {"path": "p1.parquet"}}})
+    with pytest.raises(NotImplementedError, match="Pyodide"):
+        remote.lazyframe("one")
+
+
+def test_verify_local_release_checks_existence_size_and_sha256(tmp_path):
+    import hashlib
+
+    duckdb.sql("SELECT 1 AS a").to_parquet(str(tmp_path / "t1.parquet"))
+    duckdb.sql("SELECT 2 AS a").to_parquet(str(tmp_path / "t2.parquet"))
+    (tmp_path / "raw.bin").write_bytes(b"abc123")
+
+    t1_bytes = (tmp_path / "t1.parquet").read_bytes()
+    t2_bytes = (tmp_path / "t2.parquet").read_bytes()
+    raw_bytes = (tmp_path / "raw.bin").read_bytes()
+
+    manifest = {
+        "resources": {
+            "t1": {
+                "path": "t1.parquet",
+                "bytes": len(t1_bytes),
+                "sha256": "SHA256:" + hashlib.sha256(t1_bytes).hexdigest().upper(),
+                "group": "g1",
+            },
+            "shards": {
+                "paths": [
+                    {
+                        "path": "t1.parquet",
+                        "bytes": len(t1_bytes),
+                        "sha256": hashlib.sha256(t1_bytes).hexdigest(),
+                    },
+                    {
+                        "path": "t2.parquet",
+                        "bytes": len(t2_bytes),
+                        "sha256": hashlib.sha256(t2_bytes).hexdigest(),
+                    },
+                ],
+                "group": "g2",
+            },
+            "raw": {"path": "raw.bin", "bytes": len(raw_bytes)},
+        }
+    }
+    (tmp_path / "metadata.json").write_text(json.dumps(manifest))
+    rel = Release.local(tmp_path)
+
+    verified = rel.verify()
+    assert set(verified) == {"t1", "shards", "raw"}
+    assert len(verified["shards"]) == 2
+    assert set(rel.verify(group="g1")) == {"t1"}
+    with pytest.raises(ValueError, match="does not declare a sha256"):
+        rel.verify(require_hash=True)
+    assert set(rel.verify(["t1", "shards"], require_hash=True)) == {"t1", "shards"}
+
+    # Corrupt content without changing file length -> SHA-256 mismatch caught.
+    (tmp_path / "t2.parquet").write_bytes(b"\x00" * len(t2_bytes))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        rel.verify("shards")
+    # check_hash=False still verifies existence and byte size.
+    assert rel.verify("shards", check_hash=False)["shards"][1] == tmp_path / "t2.parquet"
+
+    # Change length -> size mismatch caught.
+    (tmp_path / "raw.bin").write_bytes(b"short")
+    with pytest.raises(ValueError, match="Size mismatch"):
+        rel.verify("raw")
+
+    # Missing file -> FileNotFoundError.
+    (tmp_path / "raw.bin").unlink()
+    with pytest.raises(FileNotFoundError, match="Missing file"):
+        rel.verify("raw")
+
+    # Remote release rejected.
+    with pytest.raises(ValueError, match="only supports local releases"):
+        Release.http("https://example.org/data").verify()
