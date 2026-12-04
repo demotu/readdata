@@ -87,6 +87,12 @@ with rel.open_resource("scans") as stream, ZipFile(stream) as archive:
 
 In Pyodide/WebAssembly, `Release` automatically uses synchronous Web Worker `XMLHttpRequest` byte-range reads registered as an `fsspec` filesystem for DuckDB—no `httpfs` extension required.
 
+## How to cite
+
+If you use `readdata` in your research, please cite:
+
+- Duarte, M. (2026). *readdata: Read files and structured data releases locally, over HTTP, from GitHub/Zenodo, or in the browser*. Zenodo. [https://doi.org/10.5281/zenodo.24826839](https://doi.org/10.5281/zenodo.24826839) *(resolves to the latest release; v0.1.1 is [10.5281/zenodo.24826840](https://doi.org/10.5281/zenodo.24826840))*.
+
 ## License
 
 MIT License. See [LICENSE](LICENSE).

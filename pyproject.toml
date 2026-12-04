@@ -39,6 +39,7 @@ dev = ["build", "pytest", "ruff>=0.15", "twine"]
 Homepage = "https://github.com/demotu/readdata"
 Documentation = "https://github.com/demotu/readdata#readme"
 Issues = "https://github.com/demotu/readdata/issues"
+Zenodo = "https://doi.org/10.5281/zenodo.24826839"
 
 [tool.setuptools]
 packages = ["readdata"]

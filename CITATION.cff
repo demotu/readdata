@@ -9,6 +9,8 @@ authors:
     orcid: "https://orcid.org/0000-0002-0344-7460"
 version: "0.1.1"
 date-released: "2026-12-04"
+# Concept DOI resolves to the latest release (v0.1.1: 10.5281/zenodo.24826840).
+doi: "10.5281/zenodo.24826839"
 license: MIT
 repository-code: "https://github.com/demotu/readdata"
 url: "https://pypi.org/project/readdata/"
