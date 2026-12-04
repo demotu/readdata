@@ -1,15 +1,15 @@
 cff-version: 1.2.0
 type: software
-title: "readdata: Read files and structured data releases locally, over HTTP, from GitHub/Zenodo, or in the browser"
+title: "readdata: Read files and structured data releases locally, over HTTP, from GitHub, Zenodo, or Figshare, or in the browser"
 message: "If you use readdata in your work, please cite this software."
 authors:
   - family-names: Duarte
     given-names: Marcos
     affiliation: "Federal University of ABC"
     orcid: "https://orcid.org/0000-0002-0344-7460"
-version: "0.1.1"
+version: "0.2.0"
 date-released: "2026-12-04"
-# Concept DOI resolves to the latest release (v0.1.1: 10.5281/zenodo.24826840).
+# Concept DOI resolves to the latest release.
 doi: "10.5281/zenodo.24826839"
 license: MIT
 repository-code: "https://github.com/demotu/readdata"

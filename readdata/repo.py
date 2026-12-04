@@ -1,13 +1,15 @@
-"""Local-first repository and HTTP file resolution with atomic temp caching."""
+"""Local-first repository, GitHub, Figshare, and HTTP file resolution with atomic temp caching."""
 
 from __future__ import annotations
 
 import hashlib
 import tempfile
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 
+from . import _figshare
 from ._paths import relative_posix_path
 
 DEFAULT_CACHE_DIR_NAME = "readdata-cache"
@@ -65,26 +67,18 @@ def _find_local_file(relative: PurePosixPath, start_dir: Path | str | None) -> P
     return None
 
 
-def repo_file(
-    path: str | PurePosixPath,
+def _resolve_or_download(
+    relative: PurePosixPath,
     *,
-    base_url: str,
-    start_dir: Path | str | None = None,
-    local: bool = True,
-    cache_dir: Path | str | None = None,
-    sha256: str | None = None,
-    timeout: float = 30.0,
-    retries: int = 2,
+    cache_key_source: str,
+    resolve_url,
+    start_dir: Path | str | None,
+    local: bool,
+    cache_dir: Path | str | None,
+    sha256: str | None,
+    timeout: float,
+    retries: int,
 ) -> Path:
-    """Resolve a repository-relative file locally, or fetch and cache a copy over HTTP(S).
-
-    When ``local=True`` (the default), local files found by walking up from ``start_dir``
-    (or ``marimo.notebook_dir()`` / current working directory) take precedence over remote
-    downloads. Set ``local=False`` to always fetch from ``base_url``. When fetching
-    remotely, ``urllib3`` automatically selects its browser transport in Pyodide.
-    """
-    relative = relative_posix_path(path, label="repository-relative")
-    normalized_base = _normalize_base_url(base_url)
     expected_sha256 = _normalize_sha256(sha256) if sha256 is not None else None
 
     if local:
@@ -103,7 +97,7 @@ def repo_file(
         if cache_dir is not None
         else Path(tempfile.gettempdir()) / DEFAULT_CACHE_DIR_NAME
     )
-    key = hashlib.sha256(normalized_base.rstrip("/").encode()).hexdigest()[:16]
+    key = hashlib.sha256(cache_key_source.rstrip("/").encode()).hexdigest()[:16]
     cached = (cache_root / key).joinpath(*relative.parts)
 
     if cached.is_file():
@@ -112,7 +106,7 @@ def repo_file(
 
     import urllib3
 
-    url = normalized_base + quote(relative.as_posix(), safe="/")
+    url = resolve_url()
     response = urllib3.request("GET", url, timeout=timeout, retries=retries)
     if response.status != 200:
         raise OSError(f"Cannot load {relative.as_posix()}: HTTP {response.status} from {url}")
@@ -134,13 +128,48 @@ def repo_file(
     return cached
 
 
+def repo_file(
+    path: str | PurePosixPath,
+    *,
+    base_url: str,
+    start_dir: Path | str | None = None,
+    local: bool = True,
+    cache_dir: Path | str | None = None,
+    sha256: str | None = None,
+    timeout: float = 30.0,
+    retries: int = 2,
+) -> Path:
+    """Resolve a repository-relative file locally, or fetch and cache a copy over HTTP(S).
+
+    When ``local=True`` (the default), local files found by walking up from ``start_dir``
+    (or ``marimo.notebook_dir()`` / current working directory) take precedence over remote
+    downloads. Set ``local=False`` to always fetch from ``base_url``. When fetching
+    remotely, ``urllib3`` automatically selects its browser transport in Pyodide.
+    """
+    relative = relative_posix_path(path, label="repository-relative")
+    normalized_base = _normalize_base_url(base_url)
+    return _resolve_or_download(
+        relative,
+        cache_key_source=normalized_base,
+        resolve_url=lambda: normalized_base + quote(relative.as_posix(), safe="/"),
+        start_dir=start_dir,
+        local=local,
+        cache_dir=cache_dir,
+        sha256=sha256,
+        timeout=timeout,
+        retries=retries,
+    )
+
+
 @dataclass(frozen=True)
 class Repo:
-    """A repository or HTTP directory resolved locally first, then cached over HTTP(S).
+    """A repository, GitHub repo, Figshare article, or HTTP directory resolved locally first.
 
-    Example:
+    Examples:
         >>> bmc = Repo.github("BMClab/BMC", ref="master")
         >>> path = bmc.file("data/walk.trc")
+        >>> wbds = Repo.figshare(5722711, version=2)
+        >>> info = wbds.file("WBDSinfo.xlsx")
     """
 
     base_url: str
@@ -149,6 +178,7 @@ class Repo:
     cache_dir: Path | None = None
     timeout: float = 30.0
     retries: int = 2
+    _figshare: tuple[str, str | None] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "base_url", _normalize_base_url(self.base_url))
@@ -190,9 +220,66 @@ class Repo:
             retries=retries,
         )
 
+    @classmethod
+    def figshare(
+        cls,
+        article: int | str,
+        *,
+        version: int | str | None = None,
+        start_dir: Path | str | None = None,
+        local: bool = True,
+        cache_dir: Path | str | None = None,
+        timeout: float = 30.0,
+        retries: int = 2,
+    ) -> Repo:
+        """Create a Repo backed by a public Figshare article (optionally pinned to ``version``).
+
+        Files are resolved by filename (e.g. ``"WBDSinfo.xlsx"``) via the Figshare v2 API,
+        matching local downloads first and preserving filenames in the local cache.
+        """
+        article_id, version_id = _figshare.validate_article(article, version)
+        return cls(
+            _figshare.article_url(article_id, version_id),
+            start_dir=Path(start_dir) if start_dir is not None else None,
+            local=local,
+            cache_dir=Path(cache_dir) if cache_dir is not None else None,
+            timeout=timeout,
+            retries=retries,
+            _figshare=(article_id, version_id),
+        )
+
+    @cached_property
+    def _figshare_files(self) -> dict[str, _figshare.FigshareFile]:
+        assert self._figshare is not None
+        article_id, version_id = self._figshare
+        return _figshare.fetch_files(
+            article_id,
+            version_id,
+            timeout=self.timeout,
+            retries=self.retries,
+        )
+
+    def list_files(self) -> list[str]:
+        """Return sorted remote filenames for API-backed sources such as Figshare."""
+        if self._figshare is None:
+            raise NotImplementedError(
+                "list_files() is only supported for API-backed sources such as Figshare"
+            )
+        return sorted(self._figshare_files)
+
     def url(self, path: str | PurePosixPath) -> str:
         """Return the remote HTTP(S) URL for a repository-relative POSIX path."""
         relative = relative_posix_path(path, label="repository-relative")
+        if self._figshare is not None:
+            name = relative.as_posix()
+            entry = self._figshare_files.get(name)
+            if entry is None and "/" in name:
+                entry = self._figshare_files.get(name.replace("/", "_"))
+            if entry is None:
+                article_id, version_id = self._figshare
+                suffix = f" v{version_id}" if version_id is not None else ""
+                raise FileNotFoundError(f"File {name!r} not found in Figshare article {article_id}{suffix}")
+            return entry.download_url
         return self.base_url + quote(relative.as_posix(), safe="/")
 
     def file(
@@ -204,9 +291,11 @@ class Repo:
         local: bool | None = None,
     ) -> Path:
         """Resolve a repository-relative file locally, or fetch and cache a copy."""
-        return repo_file(
-            path,
-            base_url=self.base_url,
+        relative = relative_posix_path(path, label="repository-relative")
+        return _resolve_or_download(
+            relative,
+            cache_key_source=self.base_url,
+            resolve_url=lambda: self.url(relative),
             start_dir=self.start_dir if start_dir is None else start_dir,
             local=self.local if local is None else local,
             cache_dir=self.cache_dir,

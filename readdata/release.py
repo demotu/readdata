@@ -11,6 +11,7 @@ from functools import cached_property
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 
+from . import _figshare
 from ._paths import relative_posix_path
 
 ZENODO_FILES = "https://zenodo.org/api/records/{record}/files/"
@@ -42,13 +43,15 @@ def _import_fsspec():
 class Release:
     """A release root with a ``metadata.json`` file declaring resources by name and path.
 
-    Use ``local()``, ``http()``, ``zenodo()``, or ``auto()`` to select the source.
-    Metadata is fetched on first use. ``connect()`` returns an independent DuckDB connection.
+    Use ``local()``, ``http()``, ``zenodo()``, ``figshare()``, or ``auto()`` to select the
+    source. Metadata is fetched on first use. ``connect()`` returns an independent DuckDB
+    connection.
     """
 
     root: Path | str
     suffix: str = ""
     flat: bool = False
+    _figshare: tuple[str, str | None] | None = None
 
     @classmethod
     def local(cls, directory: Path | str) -> Release:
@@ -71,6 +74,21 @@ class Release:
         return cls.http(ZENODO_FILES.format(record=record), suffix="/content", flat=True)
 
     @classmethod
+    def figshare(cls, article: int | str, *, version: int | str | None = None) -> Release:
+        """Open the public files in a numbered Figshare article (optionally pinned to ``version``).
+
+        Resolves filenames (including ``metadata.json`` and byte sizes) via the Figshare v2 API,
+        supporting both manifest-backed Parquet releases and direct byte-range streaming via
+        :meth:`open_file`.
+        """
+        article_id, version_id = _figshare.validate_article(article, version)
+        return cls(
+            _figshare.article_url(article_id, version_id).rstrip("/") + "/",
+            flat=True,
+            _figshare=(article_id, version_id),
+        )
+
+    @classmethod
     def auto(
         cls,
         local: Path | str | Sequence[Path | str] | None = None,
@@ -84,7 +102,7 @@ class Release:
            :meth:`local`.
         2. Otherwise inspect ``local`` (a directory or sequence of directories) and open the
            first one containing ``metadata.json``.
-        3. Otherwise return ``fallback`` (e.g. ``Release.zenodo(...)`` or ``Release.http(...)``).
+        3. Otherwise return ``fallback`` (e.g. ``Release.zenodo(...)`` or ``Release.figshare(...)``).
         """
         if fallback is not None and not isinstance(fallback, cls):
             raise TypeError(
@@ -107,6 +125,33 @@ class Release:
             "No local release (metadata.json) found and no fallback Release was provided."
         )
 
+    @cached_property
+    def _figshare_files(self) -> dict[str, _figshare.FigshareFile]:
+        assert self._figshare is not None
+        article_id, version_id = self._figshare
+        return _figshare.fetch_files(article_id, version_id)
+
+    def _resolve_figshare(self, path: str | PurePosixPath) -> _figshare.FigshareFile:
+        relative = relative_posix_path(path, label="release-relative")
+        name = relative.as_posix()
+        entry = self._figshare_files.get(name)
+        if entry is None and self.flat and "/" in name:
+            entry = self._figshare_files.get(name.replace("/", "_"))
+        if entry is None:
+            assert self._figshare is not None
+            article_id, version_id = self._figshare
+            suffix = f" v{version_id}" if version_id is not None else ""
+            raise FileNotFoundError(f"File {name!r} not found in Figshare article {article_id}{suffix}")
+        return entry
+
+    def list_files(self) -> list[str]:
+        """Return sorted remote filenames for API-backed sources such as Figshare."""
+        if self._figshare is None:
+            raise NotImplementedError(
+                "list_files() is only supported for API-backed sources such as Figshare"
+            )
+        return sorted(self._figshare_files)
+
     def location(self, path: str | PurePosixPath) -> str:
         """Resolve a release-relative POSIX file path to a local path or encoded URL."""
         relative = relative_posix_path(path, label="release-relative")
@@ -118,6 +163,8 @@ class Release:
                 if flat.is_file():
                     return str(flat)
             return str(nested)
+        if self._figshare is not None:
+            return self._resolve_figshare(relative).download_url
         name = relative.as_posix()
         if self.flat:
             name = name.replace("/", "_")
@@ -125,6 +172,9 @@ class Release:
 
     def open_file(self, path: str | PurePosixPath, *, size: int | None = None):
         """Open a binary stream. Known byte size permits seeking even with a chunked HTTP HEAD."""
+        if self._figshare is not None:
+            entry = self._resolve_figshare(path)
+            return self._open(entry.download_url, entry.size if size is None else size)
         return self._open(self.location(path), size)
 
     def _open(self, target: str, size: int | None):
@@ -141,7 +191,12 @@ class Release:
 
     def open_resource(self, name: str):
         """Open a named resource, using its manifest size for remote byte ranges."""
-        return self._open(self.resource_location(name), self.metadata["resources"][name].get("bytes"))
+        spec = self.metadata["resources"][name]
+        size = spec.get("bytes")
+        if self._figshare is not None:
+            entry = self._resolve_figshare(self.resource_path(name))
+            return self._open(entry.download_url, entry.size if size is None else size)
+        return self._open(self.resource_location(name), size)
 
     @cached_property
     def metadata(self) -> dict:
@@ -150,8 +205,9 @@ class Release:
             with self.open_file("metadata.json") as stream:
                 return json.load(stream)
         except FileNotFoundError as exc:
+            target = self.root if self._figshare else self.location("metadata.json")
             raise FileNotFoundError(
-                f"Release metadata missing at {self.location('metadata.json')}. "
+                f"Release metadata missing at {target}. "
                 "Select the directory containing the downloaded metadata.json or configure a hosted release."
             ) from exc
 
@@ -190,7 +246,13 @@ class Release:
             fs = ReleaseFileSystem()
             if not con.filesystem_is_registered(fs.protocol):
                 con.register_filesystem(fs)
-            path = fs.resource(self.resource_location(name), self.metadata["resources"][name].get("bytes"))
+            size = self.metadata["resources"][name].get("bytes")
+            if self._figshare is not None:
+                entry = self._resolve_figshare(self.resource_path(name))
+                target, size = entry.download_url, (entry.size if size is None else size)
+            else:
+                target = self.resource_location(name)
+            path = fs.resource(target, size)
         else:
             path = self.resource_location(name)
         return con.read_parquet(path, hive_partitioning=False)

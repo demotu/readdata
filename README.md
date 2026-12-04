@@ -3,22 +3,22 @@
 [![PyPI version](https://badge.fury.io/py/readdata.svg)](https://badge.fury.io/py/readdata)
 [![DOI](https://zenodo.org/badge/1483328523.svg)](https://zenodo.org/badge/latestdoi/1483328523)
 
-Read repository files and structured data releases transparently—locally, over HTTP(S), from GitHub or Zenodo, or in the browser (Pyodide / marimo WebAssembly).
+Read repository files and structured data releases transparently—locally, over HTTP(S), from GitHub, Zenodo, or Figshare, or in the browser (Pyodide / marimo WebAssembly).
 
 `readdata` provides two small, complementary APIs with isolated dependencies:
 
-1. **`Repo` / `repo_file`** *(core — `urllib3` only)*: resolve individual repository files (`.csv`, `.trc`, `.c3d`, `.txt`, images, archives) locally first, falling back to an atomic cached HTTP(S) download with optional SHA-256 verification.
-2. **`Release`** *(optional `[release]` extra — `duckdb` + `fsspec`)*: open manifest-backed data releases (`metadata.json`) from a local directory, an HTTP mirror, or a numbered Zenodo record with lazy DuckDB SQL views over Parquet and seekable binary streams (including byte-range reads in Pyodide).
+1. **`Repo` / `repo_file`** *(core — `urllib3` only)*: resolve individual files (`.csv`, `.trc`, `.c3d`, `.txt`, `.xlsx`, images, archives) locally first, falling back to an atomic cached HTTP(S) download from GitHub, Figshare, or any HTTP URL with optional SHA-256 verification.
+2. **`Release`** *(optional `[release]` extra — `duckdb` + `fsspec`)*: open manifest-backed data releases (`metadata.json`) or remote archive files from a local directory, an HTTP mirror, Zenodo, or Figshare with lazy DuckDB SQL views over Parquet and seekable byte-range streams (including Pyodide/WebAssembly for CORS-enabled hosts).
 
 ## Installation
 
-For repository/notebook file access (lightweight, pure Python):
+For repository, GitHub, and Figshare file access (lightweight, pure Python):
 
 ```bash
 pip install readdata
 ```
 
-For manifest-backed Parquet/DuckDB releases and remote streaming:
+For manifest-backed Parquet/DuckDB releases and remote byte-range streaming:
 
 ```bash
 pip install "readdata[release]"
@@ -30,16 +30,21 @@ For remote binary streaming without DuckDB:
 pip install "readdata[http]"
 ```
 
-## 1. Repository files (`Repo` & `repo_file`)
+## 1. Repository, GitHub, and Figshare files (`Repo` & `repo_file`)
 
 Designed for notebooks and scripts that should read a local checkout when present and automatically fetch a temporary cached copy when opened standalone (e.g., in `molab`, `marimo.app`, Google Colab, or GitHub Pages WebAssembly):
 
 ```python
 from readdata import Repo, repo_file
 
-# Configure a GitHub repository once (e.g., in a BMC tutorial notebook)
+# GitHub repository (e.g., BMClab/BMC tutorial notebooks)
 bmc = Repo.github("BMClab/BMC", ref="master")
 walk = bmc.file("data/walk.trc")
+
+# Public Figshare article resolved by real filename (e.g., RBDS v4)
+rbds = Repo.figshare(4543435, version=4)
+files = rbds.list_files()
+static = rbds.file("RBDS001static.txt")
 
 # Optional SHA-256 verification
 sample = bmc.file("data/walk.trc", sha256="...")
@@ -53,9 +58,9 @@ path = repo_file(
 
 Local lookup walks upward from `start_dir` (defaulting to `marimo.notebook_dir()` when running inside marimo, otherwise the current working directory). Pass `local=False` to force fetching from the remote URL.
 
-## 2. Structured data releases (`Release`)
+## 2. Structured releases & byte-range streaming (`Release`)
 
-Designed for versioned datasets whose root directory contains a `metadata.json` file mapping resource names to relative paths (and optional `bytes` and `zenodo_filename` fields):
+Designed for versioned datasets whose root directory contains a `metadata.json` file mapping resource names to relative paths (and optional `bytes` and `zenodo_filename` fields), as well as direct byte-range streaming into large remote archives on Zenodo, Figshare, or HTTP mirrors:
 
 ```json
 {
@@ -67,31 +72,52 @@ Designed for versioned datasets whose root directory contains a `metadata.json` 
 }
 ```
 
-Open a local directory, HTTP(S) mirror, Zenodo record, or resolve automatically (environment variable → local directory → remote fallback):
+Open a local directory, HTTP(S) mirror, Zenodo record, Figshare article, or resolve automatically (environment variable → local directory → remote fallback):
 
 ```python
 from zipfile import ZipFile
 from readdata import Release
 
 # Local first (env var or local directory with metadata.json), else Zenodo
-rel = Release.auto("data", env="PPDS_DATA", fallback=Release.zenodo(24544934))
+ppds = Release.auto("data", env="PPDS_DATA", fallback=Release.zenodo(24544934))
 
 # Query Parquet resources lazily with DuckDB
-with rel.connect(["trials", "features"]) as con:
+with ppds.connect(["trials", "contacts"]) as con:
     rows = con.sql("SELECT * FROM trials LIMIT 5").fetchall()
 
-# Stream a binary archive using byte ranges without downloading the whole file
-with rel.open_resource("scans") as stream, ZipFile(stream) as archive:
+# Stream a single file out of a large remote ZIP without downloading the archive
+with ppds.open_resource("scans") as stream, ZipFile(stream) as archive:
     mesh = archive.read("scans/s001l_foot.stl")
+
+# Or stream one trial straight out of a 585 MB Figshare ZIP (WBDS v2)
+wbds = Release.figshare(5722711, version=2)
+with wbds.open_file("WBDSascii.zip") as stream, ZipFile(stream) as archive:
+    trial = archive.read("WBDS01walkO01Cgrf.txt")
 ```
 
-In Pyodide/WebAssembly, `Release` automatically uses synchronous Web Worker `XMLHttpRequest` byte-range reads registered as an `fsspec` filesystem for DuckDB—no `httpfs` extension required.
+In Pyodide/WebAssembly, `Release` automatically uses synchronous Web Worker `XMLHttpRequest` byte-range reads registered as an `fsspec` filesystem for DuckDB—no `httpfs` extension required. *(Note: GitHub and Zenodo serve browser-compatible CORS headers; Figshare's Cloudflare R2 download redirects currently omit CORS headers, so Figshare access works in local Python, Google Colab, and `molab` server sessions rather than direct browser WebAssembly.)*
+
+## Example marimo notebooks
+
+Executable [marimo](https://marimo.io) notebooks in [`docs/`](docs/) demonstrate each workflow against real public biomechanics datasets:
+
+| Notebook | What it demonstrates | Cloud / browser |
+|---|---|---|
+| [`docs/github_repo_files.py`](docs/github_repo_files.py) | `Repo.github`, `repo_file`, `functools.partial`, `sha256` verification with [BMClab/BMC](https://github.com/BMClab/BMC) | [Open in molab](https://molab.marimo.io/github/demotu/readdata/blob/main/docs/github_repo_files.py) · [Open in marimo.app](https://marimo.app/github.com/demotu/readdata/blob/main/docs/github_repo_files.py) |
+| [`docs/zenodo_releases.py`](docs/zenodo_releases.py) | `Release.auto`, `Release.zenodo`, DuckDB SQL views over remote Parquet, and byte-range streaming from `scans.zip` with [PPDS](https://doi.org/10.5281/zenodo.24544934) | [Open in molab](https://molab.marimo.io/github/demotu/readdata/blob/main/docs/zenodo_releases.py) · [Open in marimo.app](https://marimo.app/github.com/demotu/readdata/blob/main/docs/zenodo_releases.py) |
+| [`docs/figshare_datasets.py`](docs/figshare_datasets.py) | `Repo.figshare`, `list_files()`, and `Release.figshare` byte-range streaming from a 585 MB ZIP with [RBDS](https://doi.org/10.6084/m9.figshare.4543435.v4) & [WBDS](https://doi.org/10.6084/m9.figshare.5722711.v2) | [Open in molab](https://molab.marimo.io/github/demotu/readdata/blob/main/docs/figshare_datasets.py) |
+
+Run any example locally with `uv`:
+
+```bash
+uv run --extra release --group docs marimo edit docs/github_repo_files.py
+```
 
 ## How to cite
 
 If you use `readdata` in your research, please cite:
 
-- Duarte, M. (2026). *readdata: Read files and structured data releases locally, over HTTP, from GitHub/Zenodo, or in the browser*. Zenodo. [https://doi.org/10.5281/zenodo.24826839](https://doi.org/10.5281/zenodo.24826839) *(resolves to the latest release; v0.1.1 is [10.5281/zenodo.24826840](https://doi.org/10.5281/zenodo.24826840))*.
+- Duarte, M. (2026). *readdata: Read files and structured data releases locally, over HTTP, from GitHub, Zenodo, or Figshare, or in the browser*. Zenodo. [https://doi.org/10.5281/zenodo.24826839](https://doi.org/10.5281/zenodo.24826839) *(resolves to the latest release)*.
 
 ## License
 

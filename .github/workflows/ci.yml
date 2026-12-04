@@ -21,7 +21,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install . pytest
-      - run: pytest tests/test_imports.py tests/test_repo.py
+      - run: pytest tests/test_imports.py tests/test_repo.py tests/test_figshare.py
 
   test:
     runs-on: ubuntu-latest
