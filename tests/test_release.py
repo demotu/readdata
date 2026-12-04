@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import threading
 from functools import partial
@@ -373,56 +374,71 @@ def test_group_filtering_and_incremental_register_avoid_unneeded_http_requests(t
         "notes": {"path": "notes.txt", "group": "santos16"},
     }
     (tmp_path / "metadata.json").write_text(json.dumps({"resources": resources}))
+    log_path = tmp_path / "requests.log"
+    log_path.write_text("", encoding="utf-8")
 
-    requested: list[str] = []
+    # Run in a child process so older DuckDB builds (e.g. 1.5.x on Python 3.10)
+    # that hold the GIL during create_view() never deadlock against an in-process HTTP thread.
+    server_script = (
+        "import sys\n"
+        "from functools import partial\n"
+        "from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer\n"
+        "from pathlib import Path\n"
+        "directory, log_path = sys.argv[1], Path(sys.argv[2])\n"
+        "class Handler(SimpleHTTPRequestHandler):\n"
+        "    def do_HEAD(self):\n"
+        "        with log_path.open('a', encoding='utf-8') as f: f.write(self.path + '\\n')\n"
+        "        super().do_HEAD()\n"
+        "    def do_GET(self):\n"
+        "        with log_path.open('a', encoding='utf-8') as f: f.write(self.path + '\\n')\n"
+        "        super().do_GET()\n"
+        "    def log_message(self, format, *args): return\n"
+        "server = ThreadingHTTPServer(('127.0.0.1', 0), partial(Handler, directory=directory))\n"
+        "print(server.server_address[1], flush=True)\n"
+        "server.serve_forever()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", server_script, str(tmp_path), str(log_path)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    port = int(proc.stdout.readline().strip())
 
-    class TrackingHandler(SimpleHTTPRequestHandler):
-        def do_HEAD(self):
-            requested.append(self.path)
-            super().do_HEAD()
+    def requested() -> list[str]:
+        return log_path.read_text(encoding="utf-8").splitlines()
 
-        def do_GET(self):
-            requested.append(self.path)
-            super().do_GET()
-
-        def log_message(self, format, *args):
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(TrackingHandler, directory=str(tmp_path)))
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     try:
-        host, port = server.server_address
-        rel = Release.http(f"http://{host}:{port}/")
+        rel = Release.http(f"http://127.0.0.1:{port}/")
         assert rel.table_names() == ["s16_trials", "s16_signals", "s17_signals"]
         assert rel.table_names(group="santos16") == ["s16_trials", "s16_signals"]
         assert rel.table_names(group="signals") == ["s16_signals", "s17_signals"]
         assert rel.table_names(group="missing") == []
 
         # Group-scoped connect touches only santos16 tables, never s17_signals.
-        requested.clear()
+        log_path.write_text("", encoding="utf-8")
         with rel.connect(group="santos16") as con:
             assert {r[0] for r in con.sql("SHOW TABLES").fetchall()} == {"s16_trials", "s16_signals"}
             assert con.sql("SELECT v FROM s16_trials").fetchall() == [(1,)]
-        assert "/s17_signals.parquet" not in requested
+        assert "/s17_signals.parquet" not in requested()
 
         # Empty connect performs zero Parquet fetches; register() loads views on demand.
-        requested.clear()
+        log_path.write_text("", encoding="utf-8")
         with rel.connect(()) as con:
             assert con.sql("SHOW TABLES").fetchall() == []
-            assert requested == []
+            assert requested() == []
             assert rel.register(con, "s16_trials") == ["s16_trials"]
             assert con.sql("SELECT v FROM s16_trials").fetchall() == [(1,)]
-        assert "/s16_signals.parquet" not in requested
-        assert "/s17_signals.parquet" not in requested
+        assert "/s16_signals.parquet" not in requested()
+        assert "/s17_signals.parquet" not in requested()
 
         with pytest.raises(ValueError, match="not both"):
             rel.connect("s16_trials", group="santos16")
         with pytest.raises(LookupError, match="missing"):
             rel.connect(group="missing")
     finally:
-        server.shutdown()
-        server.server_close()
+        proc.terminate()
+        proc.wait(timeout=5)
 
 
 def test_lazyframe_single_and_multi_file_with_union_by_name(tmp_path, monkeypatch):
