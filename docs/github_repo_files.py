@@ -92,8 +92,8 @@ def _(mo):
 
     Pass `sha256=` to verify either a local or downloaded file. If a cached copy is corrupted
     or stale, `readdata` automatically re-downloads it and verifies the new bytes before
-    returning. Pass `local=False` to bypass any local checkout and always fetch from the remote
-    URL.
+    returning. Pass `local=False` to bypass any local checkout and fetch the current remote
+    file (a cached copy is reused only when it matches `sha256=`).
     """)
     return
 

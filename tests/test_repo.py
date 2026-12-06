@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
 import sys
+import tempfile
 import threading
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from readdata import Repo, repo_file
+from readdata import repo as repo_module
 
 
 class _CountingHandler(SimpleHTTPRequestHandler):
@@ -54,6 +58,7 @@ def test_repo_file_prefers_local_parent_directory(tmp_path, file_server):
     checkout = tmp_path / "checkout"
     nested = checkout / "notebooks" / "gait"
     nested.mkdir(parents=True)
+    (checkout / ".git").mkdir()
     local_asset = checkout / "data" / "walk.trc"
     local_asset.parent.mkdir(parents=True)
     local_asset.write_bytes(b"local copy")
@@ -69,6 +74,7 @@ def test_repo_file_uses_marimo_notebook_dir_when_available(tmp_path, file_server
     checkout = tmp_path / "bmc"
     nb_dir = checkout / "notebooks"
     nb_dir.mkdir(parents=True)
+    (checkout / ".git").write_text("gitdir: ../.git/worktrees/bmc\n")  # a worktree's .git is a file
     asset = checkout / "data" / "walk.trc"
     asset.parent.mkdir(parents=True)
     asset.write_bytes(b"from marimo dir")
@@ -112,6 +118,124 @@ def test_repo_file_local_false_skips_local_copy(tmp_path, file_server):
     assert fetched != local_asset
     assert fetched.read_bytes() == b"frame,x,y\n1,2,3\n"
     assert requests == ["/data/walk.trc"]
+
+
+def test_repo_file_local_false_refetches_instead_of_reusing_stale_cache(tmp_path, file_server):
+    base_url, remote_root, requests = file_server
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    fetch = partial(
+        repo_file, "data/walk.trc", base_url=base_url, start_dir=empty_dir, cache_dir=tmp_path / "cache"
+    )
+
+    assert fetch(local=False).read_bytes() == b"frame,x,y\n1,2,3\n"
+    (remote_root / "data" / "walk.trc").write_bytes(b"frame,x,y\n9,9,9\n")  # e.g. branch 'main' moved
+
+    # The default mode reuses the cached download...
+    assert fetch().read_bytes() == b"frame,x,y\n1,2,3\n"
+    assert len(requests) == 1
+    # ...while local=False fetches the current remote file and refreshes the cache.
+    assert fetch(local=False).read_bytes() == b"frame,x,y\n9,9,9\n"
+    assert len(requests) == 2
+    assert fetch().read_bytes() == b"frame,x,y\n9,9,9\n"
+
+    # A cached copy whose sha256 is pinned cannot be stale, so local=False reuses it.
+    digest = hashlib.sha256(b"frame,x,y\n9,9,9\n").hexdigest()
+    assert fetch(local=False, sha256=digest).read_bytes() == b"frame,x,y\n9,9,9\n"
+    assert len(requests) == 2
+
+
+def test_repo_file_ignores_parent_directories_outside_a_git_checkout(tmp_path, file_server):
+    base_url, _, requests = file_server
+    # An unrelated file with the same relative path sits in an ancestor folder.
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "walk.trc").write_bytes(b"unrelated")
+    notebooks = tmp_path / "downloads" / "project" / "notebooks"
+    notebooks.mkdir(parents=True)
+
+    fetch = partial(repo_file, "data/walk.trc", base_url=base_url, start_dir=notebooks)
+
+    assert fetch(cache_dir=tmp_path / "cache").read_bytes() == b"frame,x,y\n1,2,3\n"
+    assert requests == ["/data/walk.trc"]
+
+    # Inside a checkout the search stops at the checkout root, not at the ancestor above it.
+    (tmp_path / "downloads" / "project" / ".git").mkdir()
+    assert fetch(cache_dir=tmp_path / "fresh_cache").read_bytes() == b"frame,x,y\n1,2,3\n"
+    assert len(requests) == 2
+
+
+def test_repo_file_does_not_treat_home_dotfiles_repo_as_a_checkout(tmp_path, file_server, monkeypatch):
+    base_url, remote_root, requests = file_server
+    home = tmp_path / "home"
+    (home / ".git").mkdir(parents=True)
+    (home / "info.csv").write_bytes(b"unrelated")
+    notebooks = home / "downloads" / "dataset"
+    notebooks.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    (remote_root / "info.csv").write_bytes(b"remote info")
+
+    resolved = repo_file("info.csv", base_url=base_url, start_dir=notebooks, cache_dir=tmp_path / "cache")
+    assert resolved.read_bytes() == b"remote info"
+    assert requests == ["/info.csv"]
+    # Files directly in the start directory are always found.
+    assert repo_file("info.csv", base_url=base_url, start_dir=home) == (home / "info.csv").resolve()
+
+
+posix_only = pytest.mark.skipif(not hasattr(os, "getuid"), reason="per-user temp cache naming is POSIX-only")
+
+
+@pytest.fixture
+def private_tmp(tmp_path, monkeypatch):
+    """Point tempfile at a fresh directory standing in for the shared system /tmp."""
+    shared_tmp = tmp_path / "shared_tmp"
+    shared_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(shared_tmp))
+    monkeypatch.setattr(repo_module, "_fallback_cache_root", None, raising=False)
+    return shared_tmp
+
+
+@posix_only
+def test_default_cache_is_private_to_the_current_user(private_tmp, tmp_path, file_server):
+    base_url, _, _ = file_server
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+
+    resolved = repo_file("data/walk.trc", base_url=base_url, start_dir=empty_dir)
+    cache_root = private_tmp / f"readdata-cache-{os.getuid()}"
+    assert resolved.is_relative_to(cache_root)
+    info = cache_root.lstat()
+    assert info.st_uid == os.getuid()
+    assert stat.S_IMODE(info.st_mode) == 0o700
+
+
+@posix_only
+@pytest.mark.parametrize("squat", ["world-writable", "symlink"])
+def test_default_cache_ignores_a_planted_shared_directory(private_tmp, tmp_path, file_server, squat):
+    base_url, _, requests = file_server
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    cache_root = private_tmp / f"readdata-cache-{os.getuid()}"
+    key = hashlib.sha256(base_url.rstrip("/").encode()).hexdigest()[:16]
+    if squat == "world-writable":
+        cache_root.mkdir()
+        cache_root.chmod(0o777)
+        planted_root = cache_root
+    else:
+        planted_root = tmp_path / "elsewhere"
+        planted_root.mkdir()
+        cache_root.symlink_to(planted_root, target_is_directory=True)
+    planted = planted_root / key / "data" / "walk.trc"
+    planted.parent.mkdir(parents=True)
+    planted.write_bytes(b"ATTACKER CONTENT")
+
+    with pytest.warns(RuntimeWarning, match="not a private directory"):
+        resolved = repo_file("data/walk.trc", base_url=base_url, start_dir=empty_dir)
+    assert resolved.read_bytes() == b"frame,x,y\n1,2,3\n"
+    assert not resolved.is_relative_to(cache_root)
+    assert not resolved.is_relative_to(planted_root)
+    assert requests == ["/data/walk.trc"]
+    assert planted.read_bytes() == b"ATTACKER CONTENT"
 
 
 def test_repo_file_sha256_validation_and_stale_cache_refresh(tmp_path, file_server):

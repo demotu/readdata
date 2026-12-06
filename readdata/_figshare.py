@@ -51,8 +51,12 @@ def fetch_files(
     *,
     timeout: float = 30.0,
     retries: int = 2,
-) -> dict[str, FigshareFile]:
-    """Fetch the filename -> FigshareFile index for a public Figshare article."""
+) -> dict[str, tuple[FigshareFile, ...]]:
+    """Fetch the filename -> files index for a public Figshare article.
+
+    Figshare allows several files with the same name in one article, so each name maps to
+    every file that carries it, in API order. Use :func:`find_file` to resolve a single file.
+    """
     import urllib3
 
     url = article_url(article, version)
@@ -60,17 +64,52 @@ def fetch_files(
     if response.status != 200:
         raise OSError(f"Cannot load Figshare article {article}: HTTP {response.status} from {url}")
     payload = json.loads(response.data.decode("utf-8"))
-    files: dict[str, FigshareFile] = {}
+    files: dict[str, list[FigshareFile]] = {}
     for item in payload.get("files", []):
         name = item.get("name")
         download_url = item.get("download_url")
         if not name or not download_url:
             continue
-        files[name] = FigshareFile(
-            id=int(item["id"]),
-            name=str(name),
-            download_url=str(download_url),
-            size=int(item["size"]) if item.get("size") is not None else None,
-            md5=item.get("computed_md5") or item.get("supplied_md5"),
+        files.setdefault(str(name), []).append(
+            FigshareFile(
+                id=int(item["id"]),
+                name=str(name),
+                download_url=str(download_url),
+                size=int(item["size"]) if item.get("size") is not None else None,
+                md5=item.get("computed_md5") or item.get("supplied_md5"),
+            )
         )
-    return files
+    return {name: tuple(entries) for name, entries in files.items()}
+
+
+def find_file(
+    files: dict[str, tuple[FigshareFile, ...]],
+    name: str,
+    *,
+    article: str,
+    version: str | None,
+) -> FigshareFile:
+    """Return the one file called ``name`` (or its flat ``dir_file`` spelling) in an article.
+
+    Raises ``FileNotFoundError`` when no file has the name and ``LookupError`` when several
+    files share it, rather than silently picking one of them.
+    """
+    matches = files.get(name)
+    if matches is None and "/" in name:
+        name = name.replace("/", "_")
+        matches = files.get(name)
+    label = f"Figshare article {article}" + (f" v{version}" if version is not None else "")
+    if not matches:
+        raise FileNotFoundError(f"File {name!r} not found in {label}")
+    if len(matches) > 1:
+        described = ", ".join(f"{entry.id} ({entry.size} bytes)" for entry in matches)
+        hint = (
+            "pin version= to a version of the article in which the name is unique"
+            if version is None
+            else "download the file you need by its ID instead"
+        )
+        raise LookupError(
+            f"{label} has {len(matches)} different files named {name!r} (file IDs {described}), "
+            f"so readdata cannot tell which one you mean; {hint}"
+        )
+    return matches[0]

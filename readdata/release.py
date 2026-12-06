@@ -146,23 +146,18 @@ class Release:
         )
 
     @cached_property
-    def _figshare_files(self) -> dict[str, _figshare.FigshareFile]:
+    def _figshare_files(self) -> dict[str, tuple[_figshare.FigshareFile, ...]]:
         assert self._figshare is not None
         article_id, version_id = self._figshare
         return _figshare.fetch_files(article_id, version_id)
 
     def _resolve_figshare(self, path: str | PurePosixPath) -> _figshare.FigshareFile:
         relative = relative_posix_path(path, label="release-relative")
-        name = relative.as_posix()
-        entry = self._figshare_files.get(name)
-        if entry is None and self.flat and "/" in name:
-            entry = self._figshare_files.get(name.replace("/", "_"))
-        if entry is None:
-            assert self._figshare is not None
-            article_id, version_id = self._figshare
-            suffix = f" v{version_id}" if version_id is not None else ""
-            raise FileNotFoundError(f"File {name!r} not found in Figshare article {article_id}{suffix}")
-        return entry
+        assert self._figshare is not None
+        article_id, version_id = self._figshare
+        return _figshare.find_file(
+            self._figshare_files, relative.as_posix(), article=article_id, version=version_id
+        )
 
     def list_files(self) -> list[str]:
         """Return sorted remote filenames for API-backed sources such as Figshare."""

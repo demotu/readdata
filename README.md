@@ -62,7 +62,11 @@ path = repo_file(
 )
 ```
 
-Local lookup walks upward from `start_dir` (defaulting to `marimo.notebook_dir()` when running inside marimo, otherwise the current working directory). Pass `local=False` to force fetching from the remote URL.
+Local lookup checks `start_dir` (defaulting to `marimo.notebook_dir()` when running inside marimo, otherwise the current working directory) and, inside a git checkout, each parent directory up to the checkout root. Outside a checkout, only `start_dir` itself is checked, so an unrelated file with the same name in a parent folder is never used.
+
+Downloads are cached in a private per-user folder under the system temp directory (or in `cache_dir=`), and a cached copy is reused on later calls. Pass `local=False` to skip local copies and fetch the current remote file; the cached copy is then reused only if it matches `sha256=`.
+
+Figshare articles can contain several different files with the same name. `Repo.figshare` and `Release.figshare` raise `LookupError` for such a name instead of guessing; pin `version=` to a version in which the name is unique.
 
 ## 2. Structured releases & byte-range streaming (`Release`)
 

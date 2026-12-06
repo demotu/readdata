@@ -96,8 +96,8 @@ Tests are split so CI verifies both dependency isolation and full functionality 
 | Test file | What it verifies |
 |---|---|
 | `tests/test_imports.py` | Zero eager imports of `duckdb`, `fsspec`, `marimo`, `polars`, `urllib3`; helpful `ImportError` messages when optional extras are absent |
-| `tests/test_repo.py` | Local-first resolution, marimo `notebook_dir()` discovery, atomic temp caching, SHA-256 verification and stale-cache refresh, path-traversal rejection |
-| `tests/test_figshare.py` | Figshare v2 API resolution, filename preservation, ZIP byte-range streaming, and Parquet queries against a local mock Figshare server |
+| `tests/test_repo.py` | Local-first resolution bounded by the git checkout root, marimo `notebook_dir()` discovery, atomic caching in a private per-user temp folder (ignoring planted shared folders), `local=False` refetching, SHA-256 verification and stale-cache refresh, path-traversal rejection |
+| `tests/test_figshare.py` | Figshare v2 API resolution, filename preservation, rejection of ambiguous duplicate filenames, ZIP byte-range streaming, and Parquet queries against a local mock Figshare server |
 | `tests/test_release.py` | Manifest-backed DuckDB views, flat Zenodo deposit filenames, `Release.auto` precedence, multi-file `paths` + `union_by_name`, group filtering and incremental `register()` with HTTP request tracking (confirming untouched files receive 0 requests), Polars `lazyframe()`, Pyodide `ReleaseFileSystem` / `RangeFile` byte-range caching, and local `verify()` |
 
 Run locally:

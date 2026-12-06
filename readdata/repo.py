@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
+import sys
 import tempfile
+import warnings
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath
@@ -15,6 +19,43 @@ from ._hash import normalize_sha256 as _normalize_sha256
 from ._paths import relative_posix_path
 
 DEFAULT_CACHE_DIR_NAME = "readdata-cache"
+# Used for the rest of the process when the per-user cache directory is not private.
+_fallback_cache_root: Path | None = None
+
+
+def _default_cache_root() -> Path:
+    """Return a cache directory under the system temp directory that only this user can write.
+
+    On POSIX systems ``/tmp`` is shared by all users, so the directory name includes the user ID
+    and is used only if it is a real directory owned by this user with no group or other
+    permissions. Otherwise downloads go to a fresh private directory for the rest of the process.
+    """
+    base = Path(tempfile.gettempdir())
+    getuid = getattr(os, "getuid", None)
+    if getuid is None or sys.platform == "emscripten":
+        # Windows temp directories are per-user, and the browser file system is private to the page.
+        return base / DEFAULT_CACHE_DIR_NAME
+    uid = getuid()
+    root = base / f"{DEFAULT_CACHE_DIR_NAME}-{uid}"
+    try:
+        root.mkdir(mode=0o700, exist_ok=True)
+        info = root.lstat()
+    except OSError:
+        info = None
+    if info is not None and stat.S_ISDIR(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o077:
+        return root
+
+    global _fallback_cache_root
+    if _fallback_cache_root is None:
+        _fallback_cache_root = Path(tempfile.mkdtemp(prefix=f"{DEFAULT_CACHE_DIR_NAME}-"))
+        warnings.warn(
+            f"Not using cache directory {root}: it is not a private directory owned by the current "
+            f"user. Caching downloads in {_fallback_cache_root} for this session instead; pass "
+            "cache_dir= to choose a permanent location.",
+            RuntimeWarning,
+            stacklevel=4,
+        )
+    return _fallback_cache_root
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -39,13 +80,34 @@ def _default_start_dir() -> Path | None:
         return None
 
 
+def _search_dirs(directory: Path) -> list[Path]:
+    """Return ``directory`` and, inside a git checkout, its parents up to the checkout root.
+
+    Outside a checkout only ``directory`` itself is searched, so an unrelated file with the same
+    name in a parent folder is never used. The home directory and the file system root are never
+    treated as a checkout, even when they contain ``.git`` (as with a dotfiles repository).
+    """
+    try:
+        home = Path.home().resolve()
+    except (OSError, RuntimeError):
+        home = None
+    searched = []
+    for base in (directory, *directory.parents):
+        if base == home or base == base.parent:
+            break
+        searched.append(base)
+        if (base / ".git").exists():
+            return searched
+    return [directory]
+
+
 def _find_local_file(relative: PurePosixPath, start_dir: Path | str | None) -> Path | None:
     directory = Path(start_dir).expanduser().resolve() if start_dir is not None else _default_start_dir()
     if directory is None:
         return None
     if directory.is_file():
         directory = directory.parent
-    for base in (directory, *directory.parents):
+    for base in _search_dirs(directory):
         candidate = base.joinpath(*relative.parts)
         if candidate.is_file():
             return candidate
@@ -77,15 +139,13 @@ def _resolve_or_download(
                     )
             return found
 
-    cache_root = (
-        Path(cache_dir).expanduser().resolve()
-        if cache_dir is not None
-        else Path(tempfile.gettempdir()) / DEFAULT_CACHE_DIR_NAME
-    )
+    cache_root = Path(cache_dir).expanduser().resolve() if cache_dir is not None else _default_cache_root()
     key = hashlib.sha256(cache_key_source.rstrip("/").encode()).hexdigest()[:16]
     cached = (cache_root / key).joinpath(*relative.parts)
 
-    if cached.is_file():
+    # local=False means "fetch from the remote": a cached copy is reused only when a pinned
+    # sha256 proves it holds the expected bytes, since the remote file may have changed.
+    if cached.is_file() and (local or expected_sha256 is not None):
         if expected_sha256 is None or _file_sha256(cached) == expected_sha256:
             return cached
 
@@ -126,9 +186,14 @@ def repo_file(
 ) -> Path:
     """Resolve a repository-relative file locally, or fetch and cache a copy over HTTP(S).
 
-    When ``local=True`` (the default), local files found by walking up from ``start_dir``
-    (or ``marimo.notebook_dir()`` / current working directory) take precedence over remote
-    downloads. Set ``local=False`` to always fetch from ``base_url``. When fetching
+    When ``local=True`` (the default), a local file takes precedence over remote downloads.
+    It is looked for in ``start_dir`` (or ``marimo.notebook_dir()`` / current working
+    directory) and, inside a git checkout, in each parent directory up to the checkout root.
+    Otherwise a cached download is reused, or the file is fetched from ``base_url``.
+
+    Set ``local=False`` to ignore local copies and fetch from ``base_url``; a cached copy is
+    then reused only when it matches ``sha256``. Downloads are cached in ``cache_dir`` or, by
+    default, in a private per-user directory under the system temp directory. When fetching
     remotely, ``urllib3`` automatically selects its browser transport in Pyodide.
     """
     relative = relative_posix_path(path, label="repository-relative")
@@ -234,7 +299,7 @@ class Repo:
         )
 
     @cached_property
-    def _figshare_files(self) -> dict[str, _figshare.FigshareFile]:
+    def _figshare_files(self) -> dict[str, tuple[_figshare.FigshareFile, ...]]:
         assert self._figshare is not None
         article_id, version_id = self._figshare
         return _figshare.fetch_files(
@@ -256,14 +321,10 @@ class Repo:
         """Return the remote HTTP(S) URL for a repository-relative POSIX path."""
         relative = relative_posix_path(path, label="repository-relative")
         if self._figshare is not None:
-            name = relative.as_posix()
-            entry = self._figshare_files.get(name)
-            if entry is None and "/" in name:
-                entry = self._figshare_files.get(name.replace("/", "_"))
-            if entry is None:
-                article_id, version_id = self._figshare
-                suffix = f" v{version_id}" if version_id is not None else ""
-                raise FileNotFoundError(f"File {name!r} not found in Figshare article {article_id}{suffix}")
+            article_id, version_id = self._figshare
+            entry = _figshare.find_file(
+                self._figshare_files, relative.as_posix(), article=article_id, version=version_id
+            )
             return entry.download_url
         return self.base_url + quote(relative.as_posix(), safe="/")
 
@@ -275,7 +336,10 @@ class Repo:
         start_dir: Path | str | None = None,
         local: bool | None = None,
     ) -> Path:
-        """Resolve a repository-relative file locally, or fetch and cache a copy."""
+        """Resolve a repository-relative file locally, or fetch and cache a copy.
+
+        Lookup, caching, and ``local=False`` work as in :func:`repo_file`.
+        """
         relative = relative_posix_path(path, label="repository-relative")
         return _resolve_or_download(
             relative,

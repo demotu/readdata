@@ -115,9 +115,15 @@ def figshare_server(tmp_path, monkeypatch):
     with ZipFile(zip_path, "w") as archive:
         archive.writestr("trial01.txt", "frame\tfz\n1\t500\n")
 
+    # Figshare allows several different files with the same name in one article.
+    (files_dir / "1005").write_bytes(b"old subject info\n")
+    (files_dir / "1006").write_bytes(b"corrected subject info\n")
+
     article_files = [
         {"id": 1001, "name": "info.csv", "size": (files_dir / "1001").stat().st_size},
         {"id": 1002, "name": "trials.zip", "size": zip_path.stat().st_size},
+        {"id": 1005, "name": "dup.txt", "size": (files_dir / "1005").stat().st_size},
+        {"id": 1006, "name": "dup.txt", "size": (files_dir / "1006").stat().st_size},
     ]
 
     try:
@@ -221,6 +227,29 @@ def test_repo_figshare_lists_downloads_preserves_filename_and_caches(tmp_path, f
 
     with pytest.raises(FileNotFoundError, match="missing.csv"):
         wbds.url("missing.csv")
+
+
+def test_figshare_duplicate_filenames_are_rejected_not_guessed(tmp_path, figshare_server):
+    _, get_requests = figshare_server
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    cache = tmp_path / "cache"
+
+    latest = Repo.figshare(5722711, start_dir=empty_dir, cache_dir=cache)
+    assert latest.list_files().count("dup.txt") == 1
+    ambiguous = r"2 different files named 'dup.txt' \(file IDs 1005 .*, 1006 .*pin version="
+    with pytest.raises(LookupError, match=ambiguous):
+        latest.file("dup.txt")
+    pinned = Repo.figshare(5722711, version=2, start_dir=empty_dir, cache_dir=cache)
+    with pytest.raises(LookupError, match=r"v2 has 2 different files.*by its ID"):
+        pinned.url("dup.txt")
+    assert not any(path.startswith(("/files/1005", "/files/1006")) for path in get_requests())
+
+    # Unique names in the same article still resolve.
+    assert latest.file("info.csv").read_bytes() == b"time,force\n0.0,100.5\n"
+
+    with pytest.raises(LookupError, match="dup.txt"):
+        Release.figshare(5722711).open_file("dup.txt")
 
 
 def test_repo_github_list_files_raises_not_implemented():
