@@ -7,8 +7,8 @@ authors:
     given-names: Marcos
     affiliation: "Federal University of ABC"
     orcid: "https://orcid.org/0000-0002-0344-7460"
-version: "0.3.0"
-date-released: "2026-12-04"
+version: "0.3.1"
+date-released: "2026-12-06"
 # Concept DOI resolves to the latest release.
 doi: "10.5281/zenodo.24826839"
 license: MIT

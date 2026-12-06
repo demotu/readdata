@@ -29,12 +29,13 @@ def _import_duckdb():
     return duckdb
 
 
-def _import_fsspec():
+def _import_fsspec(message: str | None = None):
     try:
         import fsspec
     except ImportError as exc:
         raise ImportError(
-            "fsspec is required to stream remote Release files. "
+            message
+            or "fsspec is required to stream remote Release files. "
             "Install it with: pip install 'readdata[release]' (or 'readdata[http]')"
         ) from exc
     return fsspec
@@ -363,6 +364,17 @@ class Release:
                 paths.append(fs.resource(target, size))
         else:
             paths = [self._entry_location(entry) for entry in entries]
+            if isinstance(self.root, Path) and any(ch in path for path in paths for ch in "*?["):
+                _import_fsspec(
+                    "fsspec is required to read local Parquet files whose paths contain glob "
+                    "characters (*, ?, [). Install it with: pip install 'readdata[release]'"
+                )
+                from ._localfs import LiteralLocalFileSystem
+
+                fs = LiteralLocalFileSystem()
+                if not con.filesystem_is_registered(fs.protocol):
+                    con.register_filesystem(fs)
+                paths = [fs.resource(path) for path in paths]
         source: str | list[str] = paths[0] if len(paths) == 1 else paths
         spec = self.metadata["resources"][name]
         use_union = bool(spec.get("union_by_name", False)) if union_by_name is None else bool(union_by_name)
@@ -430,6 +442,8 @@ class Release:
         spec = self.metadata["resources"][name]
         use_union = bool(spec.get("union_by_name", False)) if union_by_name is None else bool(union_by_name)
         scan_kwargs = {"hive_partitioning": False, **kwargs}
+        if isinstance(self.root, Path):
+            scan_kwargs.setdefault("glob", False)
         if len(locations) == 1:
             return pl.scan_parquet(locations[0], **scan_kwargs)
         if use_union:

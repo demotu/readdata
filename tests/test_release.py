@@ -545,3 +545,37 @@ def test_verify_local_release_checks_existence_size_and_sha256(tmp_path):
     # Remote release rejected.
     with pytest.raises(ValueError, match="only supports local releases"):
         Release.http("https://example.org/data").verify()
+
+
+def test_local_release_with_glob_metacharacters_does_not_expand_siblings(tmp_path):
+    selected = tmp_path / "PPDS [v1.1.1] 100%"
+    sibling_v = tmp_path / "PPDS v 100%"
+    sibling_1 = tmp_path / "PPDS 1 100%"
+    for directory, value in ((selected, 1), (sibling_v, 2), (sibling_1, 3)):
+        directory.mkdir()
+        duckdb.sql(f"SELECT {value} AS v").to_parquet(str(directory / "t.parquet"))
+    duckdb.sql("SELECT 10 AS v").to_parquet(str(selected / "extra.parquet"))
+    duckdb.sql("SELECT 99 AS v").to_parquet(str(sibling_v / "only_sibling.parquet"))
+
+    resources = {
+        "single": {"path": "t.parquet"},
+        "multi": {"paths": ["t.parquet", "extra.parquet"]},
+        "missing": {"path": "only_sibling.parquet"},
+    }
+    (selected / "metadata.json").write_text(json.dumps({"resources": resources}))
+    rel = Release.local(selected)
+
+    assert rel.table("single").fetchall() == [(1,)]
+    assert rel.table("multi").order("v").fetchall() == [(1,), (10,)]
+    with rel.connect(["single", "multi"]) as con:
+        assert con.sql("SELECT v FROM single").fetchall() == [(1,)]
+        assert con.sql("SELECT v FROM multi ORDER BY v").fetchall() == [(1,), (10,)]
+    with pytest.raises(duckdb.IOException):
+        rel.table("missing").fetchall()
+
+    pl = pytest.importorskip("polars")
+    assert rel.lazyframe("single").collect().to_dicts() == [{"v": 1}]
+    assert rel.lazyframe("multi").sort("v").collect().to_dicts() == [{"v": 1}, {"v": 10}]
+    with pytest.raises(FileNotFoundError):
+        rel.lazyframe("missing").collect()
+    assert isinstance(rel.lazyframe("single"), pl.LazyFrame)
