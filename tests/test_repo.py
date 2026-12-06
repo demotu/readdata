@@ -301,17 +301,147 @@ def test_repo_file_missing_remote_raises_oserror(tmp_path, file_server):
 
 @pytest.mark.parametrize(
     "bad_path",
-    ["../secret", "/etc/passwd", r"data\walk.trc", "https://example.org/a", ""],
+    [
+        "../secret",
+        "/etc/passwd",
+        r"data\walk.trc",
+        "https://example.org/a",
+        "",
+        ".",
+        "data/a\x00b.csv",
+        "data/a\nb.csv",
+        "C:foo.csv",
+        None,
+    ],
 )
 def test_repo_file_rejects_unsafe_paths(bad_path):
     with pytest.raises(ValueError, match="repository-relative"):
-        repo_file(bad_path, base_url="https://example.org/repo/")
+        repo_file(bad_path, base_url="https://example.org/repo/")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    ["ftp://example.org/repo/", "https://example.org/repo/?a=1", "https://example.org/repo/#frag", ""],
+)
+def test_repo_rejects_invalid_base_url(bad_url):
+    with pytest.raises(ValueError, match="HTTP\\(S\\) base directory URL"):
+        Repo(bad_url)
+
+
+@pytest.mark.parametrize("bad_sha", ["abc", "g" * 64, 12345])
+def test_repo_file_rejects_malformed_sha256(tmp_path, bad_sha):
+    with pytest.raises(ValueError, match="64-character hexadecimal SHA-256"):
+        repo_file("data/walk.trc", base_url="https://example.org/repo/", start_dir=tmp_path, sha256=bad_sha)
+
+
+def test_repo_file_accepts_file_as_start_dir(tmp_path, file_server):
+    base_url, _, requests = file_server
+    notebook = tmp_path / "analysis.py"
+    notebook.write_text("# script\n")
+    asset = tmp_path / "data" / "walk.trc"
+    asset.parent.mkdir()
+    asset.write_bytes(b"sibling copy")
+
+    resolved = repo_file("data/walk.trc", base_url=base_url, start_dir=notebook)
+    assert resolved == asset.resolve()
+    assert requests == []
+
+
+def test_default_start_dir_does_not_import_marimo_when_not_loaded(monkeypatch):
+    monkeypatch.delitem(sys.modules, "marimo", raising=False)
+    real_import = __import__
+
+    def guard_import(name, *args, **kwargs):
+        if name == "marimo":
+            raise AssertionError("marimo should not be imported outside a marimo session")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", guard_import)
+    assert repo_module._default_start_dir() is not None
+
+
+def test_repo_file_follows_more_than_two_redirects_with_default_retries(tmp_path):
+    payload = b"redirected payload"
+
+    class RedirectHandler(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/data/walk.trc":
+                self._redirect("/hop1")
+            elif self.path == "/hop1":
+                self._redirect("/hop2")
+            elif self.path == "/hop2":
+                self._redirect("/hop3")
+            elif self.path == "/hop3":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_error(404)
+
+        def _redirect(self, target: str):
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        fetched = repo_file(
+            "data/walk.trc",
+            base_url=f"http://{host}:{port}/",
+            start_dir=empty,
+            cache_dir=tmp_path / "cache",
+        )
+        assert fetched.read_bytes() == payload
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_repo_file_cleans_up_temp_file_on_write_error(tmp_path, file_server, monkeypatch):
+    base_url, _, _ = file_server
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    cache = tmp_path / "cache"
+
+    real_ntf = tempfile.NamedTemporaryFile
+
+    class FailingTempFile:
+        def __init__(self, *args, **kwargs):
+            self._inner = real_ntf(*args, **kwargs)
+            self.name = self._inner.name
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self._inner.close()
+
+        def write(self, _data):
+            raise OSError("simulated disk full")
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", FailingTempFile)
+    with pytest.raises(OSError, match="simulated disk full"):
+        repo_file("data/walk.trc", base_url=base_url, start_dir=empty, cache_dir=cache)
+    leftovers = [p for p in cache.rglob("*") if p.is_file()]
+    assert leftovers == []
 
 
 def test_repo_github_helper_and_file(tmp_path, file_server):
     bmc = Repo.github("BMClab/BMC", ref="master")
     assert bmc.base_url == "https://raw.githubusercontent.com/BMClab/BMC/master/"
-    assert bmc.url("data/walk 1.trc") == "https://raw.githubusercontent.com/BMClab/BMC/master/data/walk%201.trc"
+    assert (
+        bmc.url("data/walk 1.trc") == "https://raw.githubusercontent.com/BMClab/BMC/master/data/walk%201.trc"
+    )
 
     base_url, _, _ = file_server
     empty_dir = tmp_path / "empty"
@@ -319,7 +449,9 @@ def test_repo_github_helper_and_file(tmp_path, file_server):
     repo = Repo(base_url, start_dir=empty_dir, cache_dir=tmp_path / "cache")
     assert repo.file("data/walk.trc").read_bytes() == b"frame,x,y\n1,2,3\n"
 
-    with pytest.raises(ValueError, match="owner/name"):
-        Repo.github("just-one-part")
-    with pytest.raises(ValueError, match="git ref"):
-        Repo.github("BMClab/BMC", ref="  ")
+    for bad_repo in ("just-one-part", "owner//name", "owner/.", "../name", "a/b/c"):
+        with pytest.raises(ValueError, match="owner/name"):
+            Repo.github(bad_repo)
+    for bad_ref in ("  ", ".", "a/../b", "a/./b", "a//b", r"a\b"):
+        with pytest.raises(ValueError, match="git ref"):
+            Repo.github("BMClab/BMC", ref=bad_ref)

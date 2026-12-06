@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -46,8 +47,7 @@ def _import_polars():
         import polars
     except ImportError as exc:
         raise ImportError(
-            "Polars is required for Release.lazyframe(). "
-            "Install it with: pip install 'readdata[polars]'"
+            "Polars is required for Release.lazyframe(). Install it with: pip install 'readdata[polars]'"
         ) from exc
     return polars
 
@@ -89,9 +89,10 @@ class Release:
     @classmethod
     def zenodo(cls, record: int | str) -> Release:
         """Open the public files in a numbered Zenodo record."""
-        if not str(record).isascii() or not str(record).isdecimal():
-            raise ValueError("Expected a numeric Zenodo record ID")
-        return cls.http(ZENODO_FILES.format(record=record), suffix="/content", flat=True)
+        record_str = str(record).strip()
+        if not record_str or not record_str.isascii() or not record_str.isdecimal() or int(record_str) < 1:
+            raise ValueError("Expected a positive numeric Zenodo record ID")
+        return cls.http(ZENODO_FILES.format(record=record_str), suffix="/content", flat=True)
 
     @classmethod
     def figshare(cls, article: int | str, *, version: int | str | None = None) -> Release:
@@ -194,7 +195,7 @@ class Release:
 
     def _open(self, target: str, size: int | None):
         if isinstance(self.root, Path):
-            return open(target, "rb")
+            return Path(target).open("rb")
         if sys.platform == "emscripten":
             _import_fsspec()
             from ._browser import open_http
@@ -233,8 +234,14 @@ class Release:
         raise ValueError(f"Resource {name!r} must declare 'path' or 'paths'")
 
     def _entry_path(self, entry: dict) -> str:
-        path = entry["path"]
-        deposit_name = entry.get("zenodo_filename", path.replace("/", "_"))
+        path = relative_posix_path(entry["path"], label="release-relative").as_posix()
+        raw_deposit = entry.get("zenodo_filename")
+        if raw_deposit is None:
+            deposit_name = path.replace("/", "_")
+        elif isinstance(raw_deposit, str):
+            deposit_name = relative_posix_path(raw_deposit, label="release-relative").as_posix()
+        else:
+            raise ValueError(f"Expected 'zenodo_filename' to be a string, got {raw_deposit!r}")
         if self.flat:
             return deposit_name
         if (
@@ -269,8 +276,8 @@ class Release:
         selected = [
             name
             for name, spec in self.metadata["resources"].items()
-            if (not parquet_only or self._is_parquet_resource(name))
-            and (group is None or _matches_group(spec, group))
+            if (group is None or _matches_group(spec, group))
+            and (not parquet_only or self._is_parquet_resource(name))
         ]
         if group is not None and not selected:
             kind = "Parquet resources" if parquet_only else "resources"
@@ -309,7 +316,7 @@ class Release:
         return [
             name
             for name, spec in self.metadata["resources"].items()
-            if self._is_parquet_resource(name) and (group is None or _matches_group(spec, group))
+            if (group is None or _matches_group(spec, group)) and self._is_parquet_resource(name)
         ]
 
     def resource_paths(self, name: str) -> list[str]:
@@ -407,10 +414,8 @@ class Release:
         con = duckdb.connect()
         try:
             if isinstance(self.root, str) and sys.platform != "emscripten":
-                try:
+                with contextlib.suppress(Exception):
                     con.execute("SET enable_http_metadata_cache = true")
-                except Exception:
-                    pass
             for name in selected:
                 self.table(name, connection=con).create_view(name)
         except BaseException:
@@ -463,6 +468,8 @@ class Release:
         """
         if not isinstance(self.root, Path):
             raise ValueError("Release.verify() only supports local releases")
+        if require_hash and not check_hash:
+            raise ValueError("Cannot set require_hash=True when check_hash=False")
         selected = self._select_resources(names, group, parquet_only=False)
         verified: dict[str, list[Path]] = {}
         for name in selected:
@@ -473,6 +480,15 @@ class Release:
                     raise FileNotFoundError(f"Missing file for resource {name!r}: {file_path}")
                 expected_bytes = entry.get("bytes")
                 if expected_bytes is not None:
+                    if (
+                        isinstance(expected_bytes, bool)
+                        or not isinstance(expected_bytes, int)
+                        or expected_bytes < 0
+                    ):
+                        raise ValueError(
+                            f"Invalid byte size for resource {name!r} ({file_path}): "
+                            f"expected non-negative int, got {expected_bytes!r}"
+                        )
                     actual_bytes = file_path.stat().st_size
                     if actual_bytes != expected_bytes:
                         raise ValueError(

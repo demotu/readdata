@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 FIGSHARE_ARTICLE = "https://api.figshare.com/v2/articles/{article}"
 FIGSHARE_ARTICLE_VERSION = "https://api.figshare.com/v2/articles/{article}/versions/{version}"
@@ -60,7 +61,15 @@ def fetch_files(
     import urllib3
 
     url = article_url(article, version)
-    response = urllib3.request("GET", url, timeout=timeout, retries=retries)
+    retry = urllib3.Retry(
+        total=None,
+        connect=retries,
+        read=retries,
+        status=retries,
+        other=retries,
+        redirect=10,
+    )
+    response = urllib3.request("GET", url, timeout=timeout, retries=retry)
     if response.status != 200:
         raise OSError(f"Cannot load Figshare article {article}: HTTP {response.status} from {url}")
     payload = json.loads(response.data.decode("utf-8"))
@@ -68,13 +77,17 @@ def fetch_files(
     for item in payload.get("files", []):
         name = item.get("name")
         download_url = item.get("download_url")
-        if not name or not download_url:
+        file_id = item.get("id")
+        if not name or not download_url or file_id is None:
             continue
+        url_str = str(download_url)
+        if urlsplit(url_str).scheme not in ("http", "https"):
+            raise ValueError(f"Unsupported Figshare download URL for {name!r}: {download_url!r}")
         files.setdefault(str(name), []).append(
             FigshareFile(
-                id=int(item["id"]),
+                id=int(file_id),
                 name=str(name),
-                download_url=str(download_url),
+                download_url=url_str,
                 size=int(item["size"]) if item.get("size") is not None else None,
                 md5=item.get("computed_md5") or item.get("supplied_md5"),
             )
@@ -94,15 +107,19 @@ def find_file(
     Raises ``FileNotFoundError`` when no file has the name and ``LookupError`` when several
     files share it, rather than silently picking one of them.
     """
+    requested = name
     matches = files.get(name)
     if matches is None and "/" in name:
         name = name.replace("/", "_")
         matches = files.get(name)
     label = f"Figshare article {article}" + (f" v{version}" if version is not None else "")
     if not matches:
-        raise FileNotFoundError(f"File {name!r} not found in {label}")
+        raise FileNotFoundError(f"File {requested!r} not found in {label}")
     if len(matches) > 1:
-        described = ", ".join(f"{entry.id} ({entry.size} bytes)" for entry in matches)
+        described = ", ".join(
+            f"{entry.id} ({f'{entry.size} bytes' if entry.size is not None else 'unknown size'})"
+            for entry in matches
+        )
         hint = (
             "pin version= to a version of the article in which the name is unique"
             if version is None

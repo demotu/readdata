@@ -46,6 +46,9 @@ Zenodo = "https://doi.org/10.5281/zenodo.24826839"
 [tool.setuptools]
 packages = ["readdata"]
 
+[tool.setuptools.package-data]
+readdata = ["py.typed"]
+
 [tool.setuptools.dynamic]
 version = { attr = "readdata.__version__" }
 

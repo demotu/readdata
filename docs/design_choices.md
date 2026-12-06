@@ -97,13 +97,14 @@ Tests are split so CI verifies both dependency isolation and full functionality 
 |---|---|
 | `tests/test_imports.py` | Zero eager imports of `duckdb`, `fsspec`, `marimo`, `polars`, `urllib3`; helpful `ImportError` messages when optional extras are absent |
 | `tests/test_repo.py` | Local-first resolution bounded by the git checkout root, marimo `notebook_dir()` discovery, atomic caching in a private per-user temp folder (ignoring planted shared folders), `local=False` refetching, SHA-256 verification and stale-cache refresh, path-traversal rejection |
-| `tests/test_figshare.py` | Figshare v2 API resolution, filename preservation, rejection of ambiguous duplicate filenames, ZIP byte-range streaming, and Parquet queries against a local mock Figshare server |
+| `tests/test_figshare.py` | Figshare v2 API resolution, filename preservation, rejection of ambiguous duplicate filenames, download URL scheme validation, ZIP byte-range streaming, and Parquet queries against a local mock Figshare server |
+| `tests/test_release_core.py` | Core (zero-`duckdb`, zero-`fsspec`) local `Release` metadata, `table_names()`, `open_file()`, `verify()`, `zenodo()`/`http()` validation, and manifest edge cases |
 | `tests/test_release.py` | Manifest-backed DuckDB views, flat Zenodo deposit filenames, `Release.auto` precedence, multi-file `paths` + `union_by_name`, group filtering and incremental `register()` with HTTP request tracking (confirming untouched files receive 0 requests), Polars `lazyframe()`, Pyodide `ReleaseFileSystem` / `RangeFile` byte-range caching, and local `verify()` |
 
 Run locally:
 
 ```bash
-uv run pytest                                                          # full suite
-uv run pytest tests/test_imports.py tests/test_repo.py tests/test_figshare.py  # core-only
-uv run ruff check .                                                    # lint
+uv run pytest                                                                             # full suite
+uv run pytest tests/test_imports.py tests/test_repo.py tests/test_figshare.py tests/test_release_core.py  # core-only
+uv run ruff check . && uv run ruff format --check .                                       # lint & format
 ```

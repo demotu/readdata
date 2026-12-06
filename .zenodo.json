@@ -1,5 +1,5 @@
 {
-    "title": "readdata: Read files and structured data releases locally, over HTTP, from GitHub/Zenodo, or in the browser",
+    "title": "readdata: Read files and structured data releases locally, over HTTP, from GitHub, Zenodo, or Figshare, or in the browser",
     "creators": [
         {
             "name": "Duarte, Marcos",
@@ -14,6 +14,8 @@
         "data",
         "datasets",
         "zenodo",
+        "figshare",
+        "github",
         "duckdb",
         "parquet",
         "marimo",

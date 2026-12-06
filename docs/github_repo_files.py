@@ -4,7 +4,7 @@
 #     "marimo>=0.23.9",
 #     "matplotlib>=3.9",
 #     "numpy>=2.0",
-#     "readdata>=0.2.0",
+#     "readdata>=0.3.2",
 # ]
 # ///
 

@@ -12,10 +12,12 @@ from fsspec import AbstractFileSystem
 from fsspec.spec import AbstractBufferedFile
 
 BLOCK_SIZE = 512 * 1024
+# Cap cached full-file fallbacks so non-Range mirrors cannot exhaust WASM memory.
+MAX_FULL_FILE_BYTES = 32 * 1024 * 1024
 # At most 24 MiB shared across short-lived DuckDB connections in this worker.
 _blocks: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
-# A mirror that ignores Range returns whole files. Keep the latest one for every
-# reader of the same resource, so new DuckDB handles do not download it again.
+# A mirror that ignores Range returns whole files. Keep the latest one (up to
+# MAX_FULL_FILE_BYTES) so new DuckDB handles do not download it again.
 _full_files: dict[tuple[str, int], bytes] = {}
 
 
@@ -24,16 +26,20 @@ def _request(url: str, start: int | None = None, stop: int | None = None) -> tup
     # DuckDB and zipfile their normal seek/read interface without blocking the UI.
     from js import Uint8Array, XMLHttpRequest
 
+    ranged = start is not None and stop is not None
     request = XMLHttpRequest.new()
     request.open("GET", url, False)
     request.responseType = "arraybuffer"
-    if start is not None and stop is not None:
+    if ranged:
         request.setRequestHeader("Range", f"bytes={start}-{stop - 1}")
     request.send()
-    if request.status != 200 and not (start is not None and request.status == 206):
+    if request.status == 404:
+        raise FileNotFoundError(f"HTTP 404 reading {url}")
+    if request.status != 200 and not (ranged and request.status == 206):
         raise OSError(f"HTTP {request.status} reading {url}")
     data = Uint8Array.new(request.response).to_py().tobytes()
-    if request.status == 206 and start is not None and stop is not None:
+    if request.status == 206 and ranged:
+        assert start is not None and stop is not None
         if len(data) != stop - start:
             raise OSError(f"Incomplete byte range from {url}")
         # Browsers hide Content-Range unless CORS exposes it; check it when visible.
@@ -67,14 +73,15 @@ class RangeFile(AbstractBufferedFile):
                     if len(data) != self.size:
                         raise OSError(f"Unexpected full response size from {self.path}")
                     if self.size > BLOCK_SIZE:
-                        _full_files.clear()
-                        _full_files[self.path, self.size] = data
+                        if self.size <= MAX_FULL_FILE_BYTES:
+                            _full_files.clear()
+                            _full_files[self.path, self.size] = data
                         return data[start:end]
                 _blocks[key] = data
                 if len(_blocks) > 48:
                     _blocks.popitem(last=False)
             blocks.append(_blocks[key])
-        return b"".join(blocks)[start - first:end - first]
+        return b"".join(blocks)[start - first : end - first]
 
 
 def open_http(url: str, size: int | None):
@@ -91,8 +98,8 @@ class ReleaseFileSystem(AbstractFileSystem):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        # DuckDB can ask for the size before opening an unsized resource.
-        self._whole_file = lru_cache(maxsize=1)(_fetch)
+        # DuckDB can ask for the size before opening unsized resources (including multi-file shards).
+        self._whole_file = lru_cache(maxsize=8)(_fetch)
 
     @classmethod
     def resource(cls, url: str, size: int | None) -> str:

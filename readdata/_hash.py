@@ -8,9 +8,9 @@ from pathlib import Path
 
 def normalize_sha256(digest: str) -> str:
     """Validate and normalize a 64-char hex SHA-256 digest (optional ``sha256:`` prefix)."""
-    normalized = digest.strip().lower()
-    if normalized.startswith("sha256:"):
-        normalized = normalized[len("sha256:") :]
+    if not isinstance(digest, str):
+        raise ValueError(f"Expected a 64-character hexadecimal SHA-256 digest, got {digest!r}")
+    normalized = digest.strip().lower().removeprefix("sha256:")
     if len(normalized) != 64 or any(c not in "0123456789abcdef" for c in normalized):
         raise ValueError(f"Expected a 64-character hexadecimal SHA-256 digest, got {digest!r}")
     return normalized

@@ -438,7 +438,11 @@ def test_group_filtering_and_incremental_register_avoid_unneeded_http_requests(t
             rel.connect(group="missing")
     finally:
         proc.terminate()
-        proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 def test_lazyframe_single_and_multi_file_with_union_by_name(tmp_path, monkeypatch):
@@ -579,3 +583,112 @@ def test_local_release_with_glob_metacharacters_does_not_expand_siblings(tmp_pat
     with pytest.raises(FileNotFoundError):
         rel.lazyframe("missing").collect()
     assert isinstance(rel.lazyframe("single"), pl.LazyFrame)
+
+
+def test_browser_404_raises_file_not_found_and_caps_full_file_cache(monkeypatch):
+    from readdata import _browser
+
+    class Request404:
+        def open(self, method, url, asynchronous):
+            pass
+
+        def send(self):
+            self.status = 404
+            self.response = b""
+
+    js = SimpleNamespace(
+        XMLHttpRequest=SimpleNamespace(new=Request404),
+        Uint8Array=SimpleNamespace(new=lambda data: SimpleNamespace(to_py=lambda: data)),
+    )
+    monkeypatch.setitem(sys.modules, "js", js)
+    monkeypatch.setattr(sys, "platform", "emscripten")
+    rel = Release.http("https://example.org/missing")
+    with pytest.raises(FileNotFoundError, match="Release metadata missing at"):
+        _ = rel.metadata
+
+    # Full-file fallback larger than MAX_FULL_FILE_BYTES is served without pinning memory globally.
+    contents = bytes(range(64))
+    monkeypatch.setattr(_browser, "BLOCK_SIZE", 8)
+    monkeypatch.setattr(_browser, "MAX_FULL_FILE_BYTES", 32)
+    monkeypatch.setattr(_browser, "_full_files", {})
+    monkeypatch.setattr(_browser, "_request", lambda url, start=None, stop=None: (200, contents))
+    with _browser.open_http("https://example.org/huge", len(contents)) as stream:
+        stream.seek(10)
+        assert stream.read(5) == contents[10:15]
+    assert _browser._full_files == {}
+
+
+def test_browser_unsized_multi_file_cache_avoids_redownload_and_read_only_fs(monkeypatch):
+    from readdata import _browser
+    from readdata._localfs import LiteralLocalFileSystem
+
+    reads: list[str] = []
+
+    def fetch(url: str) -> bytes:
+        reads.append(url)
+        return url.encode()
+
+    monkeypatch.setattr(_browser, "_fetch", fetch)
+    fs = _browser.ReleaseFileSystem()
+    p1 = fs.resource("https://example.org/p1.parquet", None)
+    p2 = fs.resource("https://example.org/p2.parquet", None)
+    assert fs.info(p1)["size"] == len("https://example.org/p1.parquet")
+    assert fs.info(p2)["size"] == len("https://example.org/p2.parquet")
+    with fs.open(p1) as s1, fs.open(p2) as s2:
+        assert s1.read() == b"https://example.org/p1.parquet"
+        assert s2.read() == b"https://example.org/p2.parquet"
+    assert reads == ["https://example.org/p1.parquet", "https://example.org/p2.parquet"]
+
+    with pytest.raises(ValueError, match="read-only"):
+        fs._open(p1, mode="wb")
+    with pytest.raises(ValueError, match="read-only"):
+        LiteralLocalFileSystem()._open("/tmp/x.parquet", mode="wb")
+
+
+def test_table_and_lazyframe_union_by_name_override_and_register_group(tmp_path):
+    duckdb.sql("SELECT 1 AS id, 10 AS a").to_parquet(str(tmp_path / "p1.parquet"))
+    duckdb.sql("SELECT 2 AS id, 20 AS b").to_parquet(str(tmp_path / "p2.parquet"))
+    manifest = {
+        "resources": {
+            "shards": {"paths": ["p1.parquet", "p2.parquet"], "group": "g1"},
+        }
+    }
+    (tmp_path / "metadata.json").write_text(json.dumps(manifest))
+    rel = Release.local(tmp_path)
+
+    assert rel.table("shards", union_by_name=True).order("id").fetchall() == [
+        (1, 10, None),
+        (2, None, 20),
+    ]
+    pl = pytest.importorskip("polars")
+    assert rel.lazyframe("shards", union_by_name=True).sort("id").collect().to_dicts() == [
+        {"id": 1, "a": 10, "b": None},
+        {"id": 2, "a": None, "b": 20},
+    ]
+    assert isinstance(rel.lazyframe("shards", union_by_name=True), pl.LazyFrame)
+
+    with rel.connect(()) as con:
+        assert rel.register(con, group="g1") == ["shards"]
+        with pytest.raises(LookupError, match="nope"):
+            rel.register(con, group="nope")
+
+
+def test_local_glob_path_without_fsspec_gives_helpful_import_error(tmp_path, monkeypatch):
+    import builtins
+
+    selected = tmp_path / "dir [1]"
+    selected.mkdir()
+    duckdb.sql("SELECT 1 AS v").to_parquet(str(selected / "t.parquet"))
+    (selected / "metadata.json").write_text(json.dumps({"resources": {"t": {"path": "t.parquet"}}}))
+    rel = Release.local(selected)
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "fsspec":
+            raise ImportError("No module named 'fsspec'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with pytest.raises(ImportError, match="glob characters"):
+        rel.table("t")

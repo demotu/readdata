@@ -51,4 +51,4 @@ class LiteralLocalFileSystem(AbstractFileSystem):
     def _open(self, path: str, mode: str = "rb", **kwargs):
         if mode != "rb":
             raise ValueError("Release files are read-only")
-        return open(self._real_path(path), "rb")
+        return self._real_path(path).open("rb")

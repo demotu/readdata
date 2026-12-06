@@ -7,6 +7,9 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
   test-core:
     # Verify core installs cleanly and passes without duckdb or fsspec.
@@ -21,14 +24,18 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install . pytest
-      - run: pytest tests/test_imports.py tests/test_repo.py tests/test_figshare.py
+      - run: pytest tests/test_imports.py tests/test_repo.py tests/test_figshare.py tests/test_release_core.py
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.12", "3.14"]
+        include:
+          - os: windows-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -46,6 +53,7 @@ jobs:
           python-version: "3.14"
       - run: pip install ruff
       - run: ruff check .
+      - run: ruff format --check .
 
   build:
     needs: [test-core, test, lint]
@@ -71,7 +79,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v4
         with:
           name: dist
           path: dist/

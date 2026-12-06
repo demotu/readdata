@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import warnings
 from dataclasses import dataclass
 from functools import cached_property
@@ -21,6 +22,7 @@ from ._paths import relative_posix_path
 DEFAULT_CACHE_DIR_NAME = "readdata-cache"
 # Used for the rest of the process when the per-user cache directory is not private.
 _fallback_cache_root: Path | None = None
+_fallback_cache_lock = threading.Lock()
 
 
 def _default_cache_root() -> Path:
@@ -46,16 +48,17 @@ def _default_cache_root() -> Path:
         return root
 
     global _fallback_cache_root
-    if _fallback_cache_root is None:
-        _fallback_cache_root = Path(tempfile.mkdtemp(prefix=f"{DEFAULT_CACHE_DIR_NAME}-"))
-        warnings.warn(
-            f"Not using cache directory {root}: it is not a private directory owned by the current "
-            f"user. Caching downloads in {_fallback_cache_root} for this session instead; pass "
-            "cache_dir= to choose a permanent location.",
-            RuntimeWarning,
-            stacklevel=4,
-        )
-    return _fallback_cache_root
+    with _fallback_cache_lock:
+        if _fallback_cache_root is None:
+            _fallback_cache_root = Path(tempfile.mkdtemp(prefix=f"{DEFAULT_CACHE_DIR_NAME}-"))
+            warnings.warn(
+                f"Not using cache directory {root}: it is not a private directory owned by the current "
+                f"user. Caching downloads in {_fallback_cache_root} for this session instead; pass "
+                "cache_dir= to choose a permanent location.",
+                RuntimeWarning,
+                stacklevel=4,
+            )
+        return _fallback_cache_root
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -66,14 +69,13 @@ def _normalize_base_url(base_url: str) -> str:
 
 
 def _default_start_dir() -> Path | None:
-    try:
-        import marimo as mo
-    except ImportError:
-        mo = None
+    mo = sys.modules.get("marimo")
     if mo is not None:
-        location = mo.notebook_dir()
-        if location is not None:
-            return Path(location).resolve()
+        notebook_dir = getattr(mo, "notebook_dir", None)
+        if callable(notebook_dir):
+            location = notebook_dir()
+            if location is not None:
+                return Path(location).resolve()
     try:
         return Path.cwd().resolve()
     except OSError:
@@ -145,31 +147,46 @@ def _resolve_or_download(
 
     # local=False means "fetch from the remote": a cached copy is reused only when a pinned
     # sha256 proves it holds the expected bytes, since the remote file may have changed.
-    if cached.is_file() and (local or expected_sha256 is not None):
-        if expected_sha256 is None or _file_sha256(cached) == expected_sha256:
-            return cached
+    if (
+        cached.is_file()
+        and (local or expected_sha256 is not None)
+        and (expected_sha256 is None or _file_sha256(cached) == expected_sha256)
+    ):
+        return cached
 
     import urllib3
 
     url = resolve_url()
-    response = urllib3.request("GET", url, timeout=timeout, retries=retries)
-    if response.status != 200:
-        raise OSError(f"Cannot load {relative.as_posix()}: HTTP {response.status} from {url}")
-    if expected_sha256 is not None:
-        actual = hashlib.sha256(response.data).hexdigest()
-        if actual != expected_sha256:
-            raise ValueError(
-                f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}"
-            )
-
-    cached.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=cached.parent, delete=False) as download:
-        temporary = Path(download.name)
-        download.write(response.data)
+    retry = urllib3.Retry(
+        total=None,
+        connect=retries,
+        read=retries,
+        status=retries,
+        other=retries,
+        redirect=10,
+    )
+    response = urllib3.request("GET", url, timeout=timeout, retries=retry, preload_content=False)
+    temporary: Path | None = None
     try:
+        if response.status != 200:
+            raise OSError(f"Cannot load {relative.as_posix()}: HTTP {response.status} from {url}")
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        hasher = hashlib.sha256() if expected_sha256 is not None else None
+        with tempfile.NamedTemporaryFile(dir=cached.parent, delete=False) as download:
+            temporary = Path(download.name)
+            for chunk in response.stream(1024 * 1024):
+                download.write(chunk)
+                if hasher is not None:
+                    hasher.update(chunk)
+        if hasher is not None:
+            actual = hasher.hexdigest()
+            if actual != expected_sha256:
+                raise ValueError(f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}")
         temporary.replace(cached)
     finally:
-        temporary.unlink(missing_ok=True)
+        response.release_conn()
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return cached
 
 
@@ -250,11 +267,13 @@ class Repo:
         retries: int = 2,
     ) -> Repo:
         """Create a Repo backed by ``raw.githubusercontent.com`` for ``owner/name`` at ``ref``."""
-        parts = [part for part in repo.strip("/").split("/") if part]
-        if len(parts) != 2 or any(".." in part or "\\" in part for part in parts):
+        raw_repo = repo.strip("/")
+        parts = raw_repo.split("/") if raw_repo else []
+        if len(parts) != 2 or any(not part or part == "." or ".." in part or "\\" in part for part in parts):
             raise ValueError(f"Expected GitHub repository as 'owner/name', got {repo!r}")
         ref_clean = str(ref).strip().strip("/")
-        if not ref_clean or ".." in ref_clean.split("/") or "\\" in ref_clean:
+        ref_parts = ref_clean.split("/") if ref_clean else []
+        if not ref_parts or any(not part or part in (".", "..") for part in ref_parts) or "\\" in ref_clean:
             raise ValueError(f"Expected a valid git ref (branch, tag, or commit SHA), got {ref!r}")
         owner, name = parts
         base = (

@@ -257,6 +257,35 @@ def test_repo_github_list_files_raises_not_implemented():
         Repo.github("BMClab/BMC", ref="master").list_files()
 
 
+def test_figshare_rejects_non_http_download_url(monkeypatch):
+    import urllib3
+
+    payload = json.dumps(
+        {"id": 1, "files": [{"id": 10, "name": "evil.parquet", "download_url": "file:///etc/passwd"}]}
+    ).encode("utf-8")
+
+    class FakeResponse:
+        status = 200
+        data = payload
+
+    monkeypatch.setattr(urllib3, "request", lambda *args, **kwargs: FakeResponse())
+    with pytest.raises(ValueError, match="Unsupported Figshare download URL"):
+        _figshare.fetch_files("1")
+
+
+def test_figshare_find_file_error_messages():
+    files = {
+        "dup.txt": (
+            _figshare.FigshareFile(id=1, name="dup.txt", download_url="https://example.org/1", size=None),
+            _figshare.FigshareFile(id=2, name="dup.txt", download_url="https://example.org/2", size=42),
+        )
+    }
+    with pytest.raises(FileNotFoundError, match=r"features/missing\.parquet"):
+        _figshare.find_file(files, "features/missing.parquet", article="99", version=None)
+    with pytest.raises(LookupError, match=r"1 \(unknown size\), 2 \(42 bytes\)"):
+        _figshare.find_file(files, "dup.txt", article="99", version="1")
+
+
 def test_release_figshare_streams_zip_and_queries_parquet(figshare_server):
     pytest.importorskip("duckdb")
     pytest.importorskip("fsspec")

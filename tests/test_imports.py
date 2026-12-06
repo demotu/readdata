@@ -22,9 +22,7 @@ def test_import_readdata_does_not_eagerly_import_optional_deps():
 
 
 def test_release_table_gives_helpful_error_without_duckdb(tmp_path, monkeypatch):
-    (tmp_path / "metadata.json").write_text(
-        json.dumps({"resources": {"t": {"path": "t.parquet"}}})
-    )
+    (tmp_path / "metadata.json").write_text(json.dumps({"resources": {"t": {"path": "t.parquet"}}}))
     real_import = builtins.__import__
 
     def fake_import(name, *args, **kwargs):
@@ -55,9 +53,7 @@ def test_release_remote_open_gives_helpful_error_without_fsspec(monkeypatch):
 
 
 def test_release_lazyframe_gives_helpful_error_without_polars(tmp_path, monkeypatch):
-    (tmp_path / "metadata.json").write_text(
-        json.dumps({"resources": {"t": {"path": "t.parquet"}}})
-    )
+    (tmp_path / "metadata.json").write_text(json.dumps({"resources": {"t": {"path": "t.parquet"}}}))
     real_import = builtins.__import__
 
     def fake_import(name, *args, **kwargs):

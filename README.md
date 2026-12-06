@@ -27,7 +27,8 @@ pip install "readdata[release]"
 For Polars lazy scans (`Release.lazyframe()`):
 
 ```bash
-pip install "readdata[polars]"
+pip install "readdata[polars]"        # local releases
+pip install "readdata[http,polars]"   # remote HTTP(S) releases
 ```
 
 For remote binary streaming without DuckDB:
